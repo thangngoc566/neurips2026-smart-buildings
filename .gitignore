@@ -38,3 +38,9 @@ smart_buildings/test_buildings/
 smart_buildings/test_scenarios/
 **/holdout*/
 **/test_set*/
+# Model weights & checkpoints (luu tren Kaggle Private Dataset / Drive)
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
