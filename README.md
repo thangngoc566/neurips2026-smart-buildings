@@ -1,295 +1,237 @@
-# Smart Buildings Foundation Model Competition — Starter Kit
+# NeurIPS 2026 Smart Buildings Competition — Repository Nhóm
 
-Develop a single control policy that operates the HVAC systems of commercial
-buildings across a range of layouts and weather conditions, deciding when to
-run each air handler and the hot-water pump, setting their temperature and
-pressure setpoints, and dividing the resulting air between zones to jointly
-minimize energy cost and carbon emissions while maintaining occupant comfort.
+Chào mừng các thành viên! Đây là kho mã nguồn chung (**Private Repository**) của nhóm cho cuộc thi **[NeurIPS 2026 Smart Buildings Competition](https://www.kaggle.com/competitions/neurips-2026-smart-buildings/)** trên Kaggle.
 
-![The controlled building and its HVAC equipment](images/device_locations.png)
+> **Tài liệu gốc bằng tiếng Anh của Ban tổ chức** đã được giữ nguyên vẹn tại [README_OFFICIAL.md](README_OFFICIAL.md). Hãy đọc kỹ file này trước để cài đặt đúng môi trường và nắm quy chuẩn làm việc chung của nhóm.
 
-The evaluation spans **6 buildings × 5 weather regimes = 30 scenarios**. A
-submission is one policy that must generalize across all of them.
+---
 
-The competition runs on Kaggle. For the rules, the leaderboard, the submission
-template and how to enter, see the competition page:
-**<https://www.kaggle.com/competitions/neurips-2026-smart-buildings/>**
+## 1. Tổng Quan Nhanh Về Bài Toán & Mốc Thời Gian
 
-## Task
+* **Mục tiêu:** Xây dựng **một thuật toán/mô hình điều khiển hệ thống điều hòa – sưởi ấm (HVAC) duy nhất** có khả năng vận hành *zero-shot* trên các tòa nhà thương mại và vùng thời tiết **chưa từng thấy trước đó**.
+* **Chu kỳ điều khiển:** Mỗi kịch bản (episode) kéo dài **30 ngày liên tục = 8,640 bước** (mỗi bước cách nhau **5 phút**).
+* **Hệ thống thiết bị trong mỗi tòa nhà** (số lượng `K` cụm AHU và `V` phòng/VAV thay đổi tùy tòa nhà):
+  * `1` Hệ thống nước nóng trung tâm (**HWS**): cấp nhiệt sưởi ấm.
+  * `K` Cụm xử lý không khí (**AHU**): hút gió trời/gió hồi, làm lạnh và đẩy gió đi.
+  * `V` Hộp biến lưu lượng gió tại từng phòng (**VAV / Zone**): chỉnh độ mở cửa gió (`damper`) và van nước nóng sưởi lại (`reheat valve`).
+* **Hàm mục tiêu & Điểm Leaderboard:**
+  * Mỗi bước 5 phút tính điểm phạt âm: `Reward = 0.6 * Comfort - 0.2 * EnergyCost - 0.2 * Carbon` (`<= 0`).
+  * Điểm Leaderboard là trung bình độ lệch tuyệt đối so với `0` trên **30 kịch bản ẩn (6 tòa nhà × 5 vùng thời tiết)**: **Điểm càng thấp (càng gần 0) càng tốt.**
+* **Các mốc hạn chót bắt buộc nhớ:**
+  * **03/01/2027:** Hạn chót xác minh tài khoản & **gộp nhóm (Team Merger)** trên Kaggle.
+  * **15/01/2027:** Hạn chót nộp bài cuối cùng (tối đa **5 lần submit/ngày** cho cả nhóm; Notebook chạy offline **không Internet**, giới hạn **≤ 9 giờ**).
 
-**Action (hybrid, per step):** for each air handler and the hot-water pump, a
-discrete on/off run command plus continuous supply-air temperature, static
-pressure and recirculation setpoints (and supply-water temperature and
-differential pressure for the pump); and for each VAV box, a damper position and
-a reheat valve position. Actions are normalized to `[-1, 1]` (continuous) and
-`{0, 1}` (discrete). For a building with `K` air handlers and `V` zones, the
-discrete action has shape `K+1` and the continuous action has shape `3K+2+2V`.
+![Sơ đồ thiết bị HVAC trong tòa nhà](images/device_locations.png)
 
-The air handler picks one supply-air temperature for every zone it serves, so
-the per-zone dampers and reheat valves are the only place a per-zone decision
-can be made. Ventilation floors are enforced by the simulator: a running air
-handler holds a minimum static pressure and cannot recirculate more than 70%,
-and every damper is floored at 10% open, so "close everything" is not available
-as an energy strategy.
+---
 
-**Observation (per step, length scales with the building):**
-- Per zone: air temperature, current heating/cooling setpoints, damper position, reheat valve position, airflow setpoint
-- Per air handler: supply-air temperature, static pressure, airflow (sensed + setpoints), recirculation, cooling-request count, fan run status
-- Hot-water system: supply water temperature (sensed + setpoint)
-- Building-level occupancy count and comfort-schedule flags (in comfort mode now / soon)
-- Outside air temperature
-- Time of day and day of week (cyclically encoded)
+## 2. Hướng Dẫn Cài Đặt Lần Đầu (Sau Khi Clone Về Máy)
 
-**Reward (per step):** a weighted trade-off of occupant productivity/comfort
-minus energy cost minus carbon emissions (weights 0.6 / 0.2 / 0.2).
+Dự án chạy trực tiếp trên **Windows, macOS và Linux** (không cần WSL2 hay Docker). Yêu cầu máy đã cài **Git** và **Miniconda / Anaconda**.
 
-Because the number of air handlers and zones differs per building, both the
-observation and action vectors change shape per building — there is no fixed
-input/output layout to memorize. Your policy also receives a **building
-metadata** dict at construction time (action indices, observation field names,
-zone-to-AHU assignment, floor plan, schedule, normalization constants) so it
-can adapt to each building's structure.
-
-![Buildings differ in floor plan, zone count, and air-handler assignment](images/floorplan_variability.png)
-
-Each building is partitioned into zones served by a handful of air handlers, and
-the partition differs from building to building — the policy must infer the
-right control strategy from structure and live observations rather than recall
-fixed setpoints. A single day's rollout tracks zone temperatures against the
-comfort band, the per-step reward, and occupancy:
-
-![One day of a rollout: temperatures, reward, and occupancy](images/overview.png)
-
-## Layout
-
-```
-smart_buildings/
-  smart_control/            # the building simulator (environment, simulator, reward, models, proto, utils)
-  baselines/                # reference policies you are scored against
-  buildings/                # the 6 building definitions the set is built from
-  weather/                  # weather presets (6 recorded stations; the set uses 5)
-  training_scenarios/       # 30 generated scenarios (building × weather), each with config.gin
-  run_floor_generator.py    # sample new building configs
-  run_scenario_generator.py # building × weather -> runnable scenarios
-  run_environment.py        # load one scenario, inspect its spaces, smoke-test it
-  evaluate.py               # test YOUR policy on scenarios (env loading, rollout, POLICY_MAP)
-images/                     # figures used in this README
+### Bước 1: Clone repository về máy
+```bash
+git clone https://github.com/thangngoc566/neurips2026-smart-buildings.git
+cd neurips2026-smart-buildings
 ```
 
-## Install
+### Bước 2: Tạo môi trường Conda chuẩn (`Python 3.12`)
+> **Lưu ý quan trọng:** Phải dùng đúng file `environment.yml` có sẵn để `conda` cài `Python 3.12` và `pip` ghim đúng phiên bản `numpy==2.0.2` + `numba==0.60.0` khớp với máy chấm của Kaggle (nếu dùng `numpy >= 2.1` hoặc `Python 3.13` sẽ lỗi `numba`!).
 
 ```bash
-pip install -e .
+conda env create -f environment.yml
+conda activate smart-buildings
 ```
 
-## Quickstart
-
+Kiểm tra cài đặt thành công (kết quả chuẩn phải in ra `2.0.2 0.60.0`):
 ```bash
-# 1. Look at one scenario: its action/observation spaces and a quick rollout
+python -c "import numpy, numba, smart_buildings; print(numpy.__version__, numba.__version__)"
+```
+
+### Bước 3 (Tùy chọn): Cài thêm PyTorch nếu bạn làm mô hình Học máy / RL
+`torch` không ghi đè `numpy 2.0.2` nên an toàn để cài thêm vào môi trường `smart-buildings`:
+```bash
+# Nếu máy không có GPU mạnh (chỉ test/suy luận CPU):
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+# Hoặc nếu máy có GPU NVIDIA hỗ trợ CUDA:
+pip install torch
+```
+
+---
+
+## 3. Các Lệnh Chạy Thử & Chấm Điểm Cục Bộ (Local Benchmark)
+
+Luôn kích hoạt môi trường `conda activate smart-buildings` ở thư mục gốc của repo trước khi chạy lệnh.
+
+### 3.1. Xem thông tin không gian trạng thái / hành động của 1 kịch bản
+```bash
 python -m smart_buildings.run_environment --building building_train_1 --weather fairbanks_1
-
-# 2. Evaluate the starter policy on all 30 scenarios
-python -m smart_buildings.evaluate
 ```
 
-That runs `transfer`, the starter policy in
-`smart_buildings/baselines/transfer_policy.py`. As shipped it returns the zero
-action every step, so the evaluator works out of the box and you have a running
-shape to edit. **That file is where you write your policy.**
+### 3.2. Chạy thử nhanh (Smoke Test — 1 ngày = 288 bước, chỉ mất vài giây)
+Dùng lệnh này mỗi khi vừa viết/sửa code để kiểm tra code không văng lỗi:
+```bash
+python -m smart_buildings.evaluate --policies transfer pid_water --buildings building_train_1 --weathers fairbanks_1 --steps 288
+```
+*(Cảnh báo: Kết quả chạy ở `--steps 288` chỉ dùng để test lỗi code, **tuyệt đối không dùng để so điểm tốt/xấu** vì bỏ qua chu kỳ ngày nghỉ và không khớp thang đo 8,640 bước).*
 
-The 30 scenarios are 6 buildings against 30 weather strips, paired so that each
-building sees one strip per station and no strip is used twice. Strips are named
-`<station>_<n>` for the five stations in the set — `fairbanks`, `denver`,
-`atlanta`, `phoenix` and `singapore` — so `fairbanks_1`, `phoenix_6`, and so on.
-A sixth station, `minneapolis`, still ships as generator input, but no shipped
-scenario uses it. `training_set.yaml` is what defines the set.
+### 3.3. Chấm điểm chuẩn Local Leaderboard (Đủ 30 ngày = 8,640 bước)
+Chạy trên 1 kịch bản đủ 8,640 bước và so điểm với 4 bộ điều khiển mẫu của ban tổ chức:
+```bash
+python -m smart_buildings.evaluate --policies transfer --buildings building_train_1 --weathers fairbanks_1 --results-dir results/dev_run
+python score_leaderboard.py results/dev_run --policy transfer
+```
 
-Each strip replays a different 30-day window of recorded 2023 hourly station
-data, which is 8,640 steps at the five-minute timestep. Every step is scored;
-there is no warm-up period. There is no synthetic weather option. Buildings
-differ in envelope construction as well as in geometry, so two buildings under
-the same station still behave differently.
+Chạy đánh giá đầy đủ trên **toàn bộ 30 kịch bản huấn luyện** (thước đo chuẩn trước khi quyết định submit lên Kaggle):
+```bash
+python -m smart_buildings.evaluate --policies transfer --results-dir results/full_30
+python score_leaderboard.py results/full_30 --policy transfer --expect 30
+```
 
-The pairing is listed in `smart_buildings/training_set.yaml`. Not every
-building/strip combination exists, so check what a building has with
-`ls smart_buildings/training_scenarios/building_train_1`.
+### 3.4. Sinh thêm tòa nhà & kịch bản mới để huấn luyện / chống Overfit
+6 tòa nhà có sẵn chỉ là mẫu khởi đầu; các tòa nhà chấm thi ẩn trên Kaggle được sinh ngẫu nhiên từ cùng bộ generator này:
+```bash
+# Sinh thêm 10 tòa nhà mới từ seed 500-509 (lưu vào smart_buildings/buildings/)
+python -m smart_buildings.run_floor_generator --start-seed 500 --count 10 --no-pdf
 
-## Writing your policy
+# Kết hợp tòa nhà mới với thời tiết thành kịch bản chạy được
+python -m smart_buildings.run_scenario_generator --buildings building_0500 building_0501 --weathers fairbanks_1 phoenix_6
+```
 
-**Edit `smart_buildings/baselines/transfer_policy.py`.** It carries the full
-interface contract in its module docstring — action layout, observation layout,
-what each setpoint physically does, and the traps. Read that first;
-it is the reference, not this section.
+---
 
-A policy is a plain Python class with two methods. No base class, nothing to
-subclass:
+## 4. Cấu Trúc Thư Mục Dự Án
+
+```text
+.
+├── environment.yml              # Cấu hình tạo môi trường Conda Python 3.12 chuẩn
+├── pyproject.toml               # Khai báo thư viện ghim khớp 100% với Kaggle Docker Image
+├── score_leaderboard.py         # Script tính điểm Leaderboard MAE duy nhất từ thư mục kết quả
+├── baseline_returns.json        # Điểm chuẩn 8,640 bước của 4 baseline trên 30 kịch bản
+├── kaggle_evaluation/           # Bộ thư viện giả lập cổng chấm điểm trên Kaggle Notebook
+│   └── smart_buildings_inference_server.py
+└── smart_buildings/
+    ├── smart_control/           # Lõi giả lập nhiệt động lực học tòa nhà, thiết bị & hàm thưởng
+    ├── baselines/               # Các bộ điều khiển mẫu & nơi đặt các Policy của nhóm
+    │   ├── transfer_policy.py   # ĐỌC ĐẦU TIÊN: Chứa tài liệu chi tiết về Action/Obs & các bẫy!
+    │   ├── pid_plus.py          # Baseline mạnh nhất có sẵn (pid_water) — nên đọc để học hỏi
+    │   ├── pid.py               # Điều khiển tỷ lệ cơ bản
+    │   ├── fixed_setpoint.py    # Giữ cố định 1 dải nhiệt độ 24/7
+    │   └── bang_bang.py         # Bật/tắt đơn giản quanh ngưỡng nhiệt
+    ├── buildings/               # Cấu hình YAML của 6 tòa nhà mẫu (train 1, 2, 4, 5, 7, 8)
+    ├── weather/                 # Dữ liệu thời tiết thực tế năm 2023 của 6 trạm khí tượng
+    ├── training_scenarios/      # 30 kịch bản (tòa nhà × thời tiết) dựng sẵn file config.gin
+    ├── evaluate.py              # Script chạy mô phỏng đánh giá Policy (chứa từ điển POLICY_MAP)
+    ├── run_environment.py       # Kiểm tra nhanh cấu trúc 1 kịch bản
+    ├── run_floor_generator.py   # Công cụ sinh thêm mặt bằng tòa nhà ngẫu nhiên
+    └── run_scenario_generator.py# Công cụ ghép tòa nhà × thời tiết thành kịch bản
+```
+
+![Sự biến thiên mặt bằng và phân vùng AHU giữa các tòa nhà](images/floorplan_variability.png)
+
+---
+
+## 5. Hướng Dẫn Viết Policy Mới & 4 "Cái Bẫy" Bắt Buộc Phải Nhớ
+
+### 5.1. Cách viết Policy riêng của bạn (Tránh sửa đè code nhau!)
+**Đừng cả 3 người cùng sửa trực tiếp vào `transfer_policy.py`!** Thay vào đó:
+1. Tạo 1 file mới trong `smart_buildings/baselines/` (ví dụ `smart_buildings/baselines/my_v1_policy.py`).
+2. Viết một class có đúng 2 phương thức `__init__` và `get_action` (không cần kế thừa class nào khi test bằng `evaluate.py`; khi nộp Kaggle chỉ cần bọc nhẹ sang `kaggle_evaluation`):
 
 ```python
-class TransferPolicy:
+import numpy as np
+
+class MyV1Policy:
+    name = "my_v1"
+
     def __init__(self, building_meta_data, action_spec):
-        # building_meta_data: dict with action indices, observation field names,
-        #   zone-to-AHU assignment, floor plan, schedule, normalization stats, ...
-        # action_spec: the hybrid action spec for this building
-        ...
+        # Hàm này chỉ chạy 1 LẦN khi bắt đầu kịch bản mới (tòa nhà mới).
+        # Hãy parse toàn bộ chỉ mục (indices), sơ đồ AHU-Zone tại đây!
+        self.meta = building_meta_data
+        self.action_spec = action_spec
+        self.n_discrete = int(building_meta_data["n_discrete_action"])
+        self.n_continuous = int(building_meta_data["n_continuous_action"])
 
-    def get_action(self, obs) -> dict:
-        # return {"continuous_action": np.float32[3K+2+2V],
-        #         "discrete_action":   np.int32[K+1]}
-        ...
+    def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
+        # Hàm này được gọi 8,640 LẦN mỗi kịch bản (cần chạy nhanh, < 10ms/bước).
+        cont = np.zeros(self.n_continuous, dtype=np.float32)  # thuộc [-1.0, 1.0]
+        disc = np.ones(self.n_discrete, dtype=np.int32)       # thuộc {0, 1}
+        return {
+            "continuous_action": cont,
+            "discrete_action": disc,
+        }
 ```
 
-Keep the class name and you need change nothing else — it is already registered
-in `POLICY_MAP`. Rename it, or add a second policy, and register it there under
-whatever key you want to pass to `--policies`.
+3. Mở `smart_buildings/evaluate.py`, import class của bạn và thêm 1 dòng vào `POLICY_MAP`:
+   ```python
+   POLICY_MAP = {
+       "transfer": TransferPolicy,
+       "my_v1": MyV1Policy,  # <-- thêm key của bạn để gọi bằng --policies my_v1
+       ...
+   }
+   ```
 
-Two things worth repeating from the docstring. **The continuous action is
-interleaved**, `[temp_0, pressure_0, recirc_0, temp_1, ...]` with the two
-water-system entries appended and the zone entries after those. Read
-`building_meta_data["temp_indices"]`, `["pressure_indices"]`,
-`["recirculation_indices"]`, `["water_indices"]` and `["zone_action_indices"]`
-rather than assuming offsets. A policy that hardcodes the layout looks like it
-works and quietly drives the wrong actuator.
+### 5.2. BỐN "CÁI BẪY" KỸ THUẬT (Đọc kỹ docstring trong `transfer_policy.py`!)
+1. **Không gian `continuous_action` xếp đan xen (`interleaved`), KHÔNG gom theo nhóm:**
+   * Tuyệt đối không đoán hay gán cứng vị trí mảng! Bắt buộc đọc vị trí từ `building_meta_data["temp_indices"]`, `["pressure_indices"]`, `["recirculation_indices"]`, `["water_indices"]`, và `["zone_action_indices"]` (ánh xạ qua `ahu_zone_assignments`: `room_N` tương ứng `VAV_N`).
+   * Tương tự với `obs`: tra tên cảm biến qua `building_meta_data["observation_field_names"]` một lần trong `__init__`.
+2. **Giá trị `0.0` trong `continuous_action` KHÔNG PHẢI LÀ TẮT:**
+   * Miền liên tục được chuẩn hóa vào `[-1, 1]`, nên `0.0` tương ứng **mở 50% van / nằm chính giữa dải nhiệt**! Muốn đóng van sưởi (`reheat`) phải ghi `-1.0`.
+3. **Cụm `AHU` CHỈ LÀM LẠNH, toàn bộ SƯỞI ẤM nằm ở `HWS` + van `reheat` từng phòng:**
+   * Nhiệt độ gió ra khỏi AHU tuân theo công thức vật lý: `supply_air = min(mixed_air, setpoint)`. Ở xứ lạnh (như `fairbanks` âm 40°C), gió trộn đã lạnh hơn mức tối thiểu 285 K nên setpoint nhiệt độ AHU hoàn toàn vô tác dụng — lúc này đòn bẩy thật sự là nhiệt độ nước nóng `HWS` và van `reheat` của từng hộp `VAV`!
+4. **Phạt bậc hai không giới hạn khi lệch nhiệt độ `> 5 K` & Cấm ăn gian tên kịch bản:**
+   * Nếu bỏ mặc 1 phòng có người lệch quá `5°C` khỏi dải thoải mái, điểm phạt tăng theo **bình phương không trần** và phá hỏng điểm cả kịch bản.
+   * Trên môi trường chấm ẩn, không có tên trạm thời tiết hay ID tòa nhà — mọi thông tin khí hậu phải tự suy luận từ cảm biến nhiệt độ ngoài trời (`outside_air_temperature_sensor`) và phản hồi nhiệt của tòa nhà.
 
-And **the zero action is not the off action.** Zero is the middle of each
-normalised range, so a slot you never write is a half-open damper, not a shut
-one. Write every slot you care about, including the ones you want at rest.
+---
 
-### Evaluate your policy
+## 6. Kiểm Thử Luồng Nộp Bài Kaggle (`kaggle_evaluation`)
 
-```bash
-# One scenario, full 30-day episode
-python -m smart_buildings.evaluate --policies transfer \
-    --buildings building_train_1 --weathers fairbanks_1
+Khi nộp trên Kaggle Notebook, code của nhóm giao tiếp với container chấm điểm qua `kaggle_evaluation/smart_buildings_inference_server.py`:
 
-# All 30 scenarios
-python -m smart_buildings.evaluate --policies transfer
+```python
+from kaggle_evaluation.smart_buildings_inference_server import Policy, SmartBuildingsInferenceServer
 
-# Smoke test: one day, fast, NOT comparable to the baselines
-python -m smart_buildings.evaluate --policies transfer \
-    --buildings building_train_1 --weathers fairbanks_1 --steps 288
+class SubmissionPolicy(Policy):
+    def __init__(self, building_meta_data, action_spec):
+        super().__init__(building_meta_data, action_spec)
+        self.impl = MyV1Policy(building_meta_data, action_spec)
+
+    def get_action(self, obs):
+        return self.impl.get_action(obs)
+
+if __name__ == "__main__":
+    server = SmartBuildingsInferenceServer(SubmissionPolicy)
+    server.run()
 ```
 
-The `--steps` default is 8640, the full 30-day episode, which is the length
-`baseline_returns.json` was run at. Pass a shorter horizon only for a smoke
-test: short horizons skip eco-setback periods and flatter schedule-aware
-policies. Never compare returns taken at different step counts — a shorter
-episode is less negative, so a weaker policy can look better.
+---
 
-This writes `smart_buildings/results/<building>/<weather>/<policy>/summary.json`
-(plus charts and time series) for every scenario.
+## 7. Quy Tắc Phối Hợp Git Cho Nhóm 3 Người
 
-## Generating more training data
-
-Building generation is procedural, so you can sample as many additional
-buildings and scenarios as you like during development (the held-out evaluation
-buildings come from the same generator and ranges).
-
-```bash
-# Sample new buildings from seeds 500-509 as YAML + PDF previews. Seeds whose
-# floor plan has a zone below 20 m2 are skipped and listed at the end.
-python -m smart_buildings.run_floor_generator --start-seed 500 --count 10
-
-# Turn buildings × weather strips into runnable scenarios
-python -m smart_buildings.run_scenario_generator \
-    --buildings building_0500 building_0501 --weathers fairbanks_1 phoenix_6
-
-# Inspect / plot a generated scenario
-python -m smart_buildings.run_environment --building building_0500 --weather fairbanks_1
-python -m smart_buildings.run_scenario_generator --plot building_0500 fairbanks_1
-```
-
-Naming `--buildings` or `--weathers` takes the **cross product** of the two
-lists. Running `run_scenario_generator` with no arguments instead rebuilds the
-30 shipped pairs from `training_set.yaml`.
-
-Two things to know about what you generate:
-
-- **Construction.** Each generated building gets its own `materials:` block,
-  drawn the same way the shipped six were: six envelope properties sampled
-  independently and stratified across the batch. See
-  `smart_control/utils/materials.py` for the ranges and the reasoning. Pass
-  `--no-materials` to fall back to one default construction.
-- **Air handler count.** `num_ahus` in the YAML is a floor, not the answer. The
-  scenario generator raises it to `ceil(zones / 10)`, so the footprint decides
-  the count. The default footprint ranges are larger than the shipped six, so
-  a generated building can carry more air handlers than any shipped one — and
-  cost proportionally more to simulate. Shrink `width` and `height` in the YAML
-  if you want buildings sized like the shipped set.
-
-## Reference baselines
-
-`POLICY_MAP` in `evaluate.py` ships five policies besides `transfer`, so you can
-see what you are competing against:
-
-| key | what it does |
-| --- | --- |
-| `bang_bang` | per-air-handler on/off around the comfort band |
-| `fixed_setpoint` | one comfort band around the clock, no eco setback |
-| `pid` | proportional control, fan pressure scaled by control effort |
-| `pid_water` | `pid`, plus modulating reheat and a demand-driven hot water reset |
-| `all_off` | never runs any equipment |
-
-Run any of them with `--policies`, e.g. `--policies pid bang_bang`.
-
-The first four are scored alongside your policy as a reference range. `all_off`
-is provided so you can see what an unconditioned building costs; it is kept out
-of that set because a policy that never runs the plant is not a controller
-anyone would write, so it tells you nothing about where a real one stands. See
-the comment on `BASELINES` in `score_leaderboard.py`.
-
-There is no learned baseline. Bring your own.
-
-## Scoring
-
-Each scenario reports the policy's **total reward** — the per-step trade-off of
-occupant comfort against energy cost and carbon emissions, summed over the
-episode.
-
-The leaderboard metric is the **mean absolute error against a target of zero**,
-taken over the per-scenario mean per-step reward. **Lower is better.**
-
-The per-step reward is never positive: comfort shortfall, energy cost and carbon
-emission are all charges, and nothing is credited. So the absolute value is just
-the size of your loss, and zero would mean perfect comfort delivered at no energy
-and no carbon cost, which nothing can reach. Treat zero as the ideal and your
-score as the distance from it.
-
-The 30 per-scenario values are averaged with equal weight. There is no
-per-building or per-weather score: grouping is deliberately avoided, since any
-grouping imposes an arbitrary weighting and hides within-group variance.
-
-The baseline returns ship in `baseline_returns.json` at the repo root — the
-four baselines run on all 30 shipped training scenarios with 8640-step
-(30-day) episodes. They do not enter the metric, which needs no baselines.
-`score_leaderboard.py` prints them next to your score as a reference range to
-develop against, so you only need to evaluate your own policy. 8640 is the
-`--steps` default, so a plain `evaluate` run is already scoreable.
-Returns from different episode lengths are not comparable, so scoring is
-refused outright if your policy was run at any other step count. Pass
-`--baselines self` to read the reference returns from your own results tree
-instead, which requires running the four baselines alongside your policy.
-
-The official ranking is computed server-side on Kaggle
-(<https://www.kaggle.com/competitions/neurips-2026-smart-buildings/>) over
-held-out evaluation buildings, drawn from the same generator and parameter ranges as the shipped
-six. Their weather strips are built the same way, from recorded station data,
-and none of them is a strip shipped here. So your policy has to transfer to
-**buildings and weather it has not seen**, rather than memorize the shipped
-set.
-
-## Reference file guide
-
-| File | What it does |
-| --- | --- |
-| `run_floor_generator.py` | Sample building configs (`building_XXXX.yaml` + PDF preview). |
-| `run_scenario_generator.py` | Combine buildings × weather into `training_scenarios/` (`config.gin`); can plot a scenario's floor plan and zone map. |
-| `run_environment.py` | Load one scenario, print its action/observation spec and metadata, run a short rollout. |
-| `evaluate.py` | Evaluate **your** policy (any key in `POLICY_MAP`) on selected scenarios. |
-| `score_leaderboard.py` | Turn a results tree into the single leaderboard number, and print the reference baselines beside it. Reads the shipped `baseline_returns.json` by default; `--baselines self` reads those reference returns from your own tree. |
-| `baseline_returns.json` | Baseline `total_reward` per training scenario, at 8640-step episodes. Printed by `score_leaderboard.py` as a reference range; it does not enter the metric. |
-| `check_scales.py` | Assert every scenario's reward denominators match the expected `c x K`. |
-
-## License / attribution
-
-Apache License 2.0 (see `LICENSE`). Builds on Google's open-source Smart
-Buildings Simulator; see `NOTICE`.
+1. **Tuyệt đối giữ repo ở chế độ `Private`:** Không fork công khai hay copy code sang repo Public (vi phạm luật *Private Sharing* của Kaggle sẽ bị loại cả đội).
+2. **Không code thẳng trên nhánh `main`:**
+   * Trước khi bắt đầu làm việc mỗi ngày:
+     ```bash
+     git checkout main
+     git pull origin main
+     git checkout -b feat/<ten-ban>-<ten-tinh-nang>
+     ```
+   * Sau khi test chạy mượt bằng Smoke Test (`--steps 288`):
+     ```bash
+     git add .
+     git commit -m "Mo ta ngan gon thay doi va diem local neu co"
+     git push -u origin feat/<ten-ban>-<ten-tinh-nang>
+     ```
+   * Lên GitHub tạo **Pull Request** vào `main` để đồng đội nắm được thay đổi.
+3. **Không đẩy file rác / file nặng lên Git:**
+   * Các thư mục `results/`, `checkpoints/` và file trọng số `*.pt`, `*.pth`, `*.ckpt`, `*.onnx` đã được chặn trong `.gitignore`.
+   * Nếu train ra model weights tốt, hãy đặt tên rõ phiên bản (ví dụ `gnn_v2_score0.041.pt`) và tải lên **Google Drive chung** hoặc **Private Kaggle Dataset** của nhóm.
+   * Nếu tự sinh hàng chục tòa nhà mới để train trên máy cá nhân, lưu sang thư mục riêng ngoài vùng track hoặc xóa trước khi `git add` để repo luôn gọn nhẹ.
+4. **Cập nhật bản vá từ Ban tổ chức (nếu có):**
+   * Repo gốc của ban tổ chức được lưu dưới tên remote `upstream`. Khi cần kéo bản vá lỗi mới từ BTC:
+     ```bash
+     git fetch upstream
+     git merge upstream/main
+     ```
