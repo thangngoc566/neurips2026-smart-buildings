@@ -107,18 +107,25 @@ python -m smart_buildings.run_scenario_generator --buildings building_0500 build
 .
 ├── environment.yml              # Cấu hình tạo môi trường Conda Python 3.12 chuẩn
 ├── pyproject.toml               # Khai báo thư viện ghim khớp 100% với Kaggle Docker Image
+├── train_ppo.py                 # [CỦA NHÓM] Script huấn luyện mạng GNN bằng thuật toán PPO
+├── kaggle_submit.py             # [CỦA NHÓM] File đóng gói tự động để nộp lên Kaggle Notebook
 ├── score_leaderboard.py         # Script tính điểm Leaderboard MAE duy nhất từ thư mục kết quả
 ├── baseline_returns.json        # Điểm chuẩn 8,640 bước của 4 baseline trên 30 kịch bản
 ├── kaggle_evaluation/           # Bộ thư viện giả lập cổng chấm điểm trên Kaggle Notebook
 │   └── smart_buildings_inference_server.py
 └── smart_buildings/
-    ├── smart_control/           # Lõi giả lập nhiệt động lực học tòa nhà, thiết bị & hàm thưởng
-    ├── baselines/               # Các bộ điều khiển mẫu & nơi đặt các Policy của nhóm
+    ├── ml/                      # [CỦA NHÓM] Khối AI / Deep Learning đa tòa nhà
+    │   ├── feature_extractor.py # Chuyển vector obs bất kỳ thành đồ thị Global-AHU-Zone chuẩn hóa
+    │   └── residual_gnn.py      # Mạng Đồ thị Dị thể Phần dư (ResidualHeteroGNN) thuần PyTorch
+    ├── baselines/               # Các bộ điều khiển mẫu & các Policy của nhóm
+    │   ├── team_v1.py           # [CỦA NHÓM] Bộ điều khiển vật lý nền tảng v1 (đã khử dao động)
+    │   ├── team_gnn.py          # [CỦA NHÓM] Policy AI kết hợp TeamV1 + ResidualHeteroGNN
     │   ├── transfer_policy.py   # ĐỌC ĐẦU TIÊN: Chứa tài liệu chi tiết về Action/Obs & các bẫy!
-    │   ├── pid_plus.py          # Baseline mạnh nhất có sẵn (pid_water) — nên đọc để học hỏi
+    │   ├── pid_plus.py          # Baseline mạnh nhất của BTC (pid_water)
     │   ├── pid.py               # Điều khiển tỷ lệ cơ bản
     │   ├── fixed_setpoint.py    # Giữ cố định 1 dải nhiệt độ 24/7
     │   └── bang_bang.py         # Bật/tắt đơn giản quanh ngưỡng nhiệt
+    ├── smart_control/           # Lõi giả lập nhiệt động lực học tòa nhà, thiết bị & hàm thưởng
     ├── buildings/               # Cấu hình YAML của 6 tòa nhà mẫu (train 1, 2, 4, 5, 7, 8)
     ├── weather/                 # Dữ liệu thời tiết thực tế năm 2023 của 6 trạm khí tượng
     ├── training_scenarios/      # 30 kịch bản (tòa nhà × thời tiết) dựng sẵn file config.gin
@@ -186,29 +193,58 @@ class MyV1Policy:
 
 ---
 
-## 6. Kiểm Thử Luồng Nộp Bài Kaggle (`kaggle_evaluation`)
+## 6. Kiến Trúc Giải Pháp Hiện Tại Của Nhóm & Cách Huấn Luyện / Nộp Bài
 
-Khi nộp trên Kaggle Notebook, code của nhóm giao tiếp với container chấm điểm qua `kaggle_evaluation/smart_buildings_inference_server.py`:
+Hệ thống hiện tại của nhóm gồm **3 tầng kết hợp Vật lý + AI Đồ thị** (đã có điểm thực tế trên Leaderboard):
 
-```python
-from kaggle_evaluation.smart_buildings_inference_server import Policy, SmartBuildingsInferenceServer
+1. **Tầng 1 — Bộ điều khiển Vật lý nền tảng (`smart_buildings/baselines/team_v1.py`):**
+   * Đọc trực tiếp cờ `comfort_mode_now` / `comfort_mode_soon` để làm mát/sưởi sớm trước giờ mở cửa.
+   * Khử hoàn toàn dao động quá lạnh ở xứ nóng, giảm áp suất quạt tiết kiệm điện và tự ngắt lò hơi `HWS` mùa hè.
+2. **Tầng 2 — Bộ trích xuất Đồ thị Đa Tòa Nhà (`smart_buildings/ml/feature_extractor.py`):**
+   * Đổi vector `obs` có độ dài thay đổi tùy tòa nhà về 3 tensor chuẩn hóa cố định số cột: `global_feat (12,)`, `ahu_feats (K, 10)`, `zone_feats (V, 10)` và cạnh nối `zone_to_ahu (V,)`.
+3. **Tầng 3 — Mạng Đồ thị Phần dư & Huấn luyện PPO (`residual_gnn.py`, `team_gnn.py`, `train_ppo.py`):**
+   * Mạng `ResidualHeteroGNN` truyền tin 2 chiều `Zone <-> AHU <-> Global`, xuất lượng tinh chỉnh nhỏ `Delta_a` cộng thêm lên `TeamV1Policy`.
 
-class SubmissionPolicy(Policy):
-    def __init__(self, building_meta_data, action_spec):
-        super().__init__(building_meta_data, action_spec)
-        self.impl = MyV1Policy(building_meta_data, action_spec)
+### Các lệnh làm việc với Model của nhóm
+```bash
+# 1. Chạy thử Policy vật lý (team_v1) và Policy AI (team_gnn) trên máy (Smoke Test 1 ngày):
+python -m smart_buildings.evaluate --policies team_v1 team_gnn --buildings building_train_8 --weathers singapore_7 --steps 288
 
-    def get_action(self, obs):
-        return self.impl.get_action(obs)
+# 2. Chạy thử vòng lặp huấn luyện PPO nhanh trên máy cá nhân (~30 giây):
+python train_ppo.py --iters 2 --rollout-steps 72
 
-if __name__ == "__main__":
-    server = SmartBuildingsInferenceServer(SubmissionPolicy)
-    server.run()
+# 3. Huấn luyện đầy đủ trên GPU Kaggle (Notebook 'SB2026 - Team Model Training (GPU)'):
+python train_ppo.py --all-scenarios --iters 60 --rollout-steps 288 --save-path /kaggle/working/residual_gnn.pt
+
+# 4. Kiểm tra file đóng gói nộp bài Kaggle trên máy cá nhân:
+python kaggle_submit.py
 ```
+*(Khi tải file `.pt` từ mục Output của Kaggle bằng Chrome/Edge, trình duyệt tự đổi đuôi thành `residual_gnn.zip` — **đừng giải nén**, chỉ cần đổi tên đuôi `.zip` lại thành `.pt` rồi bỏ vào `checkpoints/residual_gnn.pt`!).*
 
 ---
 
-## 7. Quy Tắc Phối Hợp Git Cho Nhóm 3 Người
+## 7. Lộ Trình 45 Phút Nắm Bắt Từ Con Số 0 (Dành Cho Thành Viên Mới)
+
+Nếu bạn vừa vào nhóm và chưa biết gì về đề thi, hãy làm đúng 4 bước theo thứ tự sau:
+
+1. **Bước 1 (10 phút) — Hiểu đề bài & thiết bị:** Đọc Mục 1 của file này + đọc phần giải thích bằng chữ ở đầu file `smart_buildings/baselines/transfer_policy.py` (dòng 1–152).
+2. **Bước 2 (15 phút) — Dựng môi trường & chạy thử:** Làm theo Mục 2 để cài Conda `smart-buildings` + `torch`, sau đó chạy lệnh Smoke Test ở Mục 6 để tận mắt thấy biểu đồ nhiệt độ được sinh ra trong thư mục `smart_buildings/results/`.
+3. **Bước 3 (15 phút) — Đọc luồng code hiện tại của nhóm theo đúng thứ tự:**
+   `team_v1.py` *(hiểu cách điều khiển vật lý)* ➔ `feature_extractor.py` *(hiểu cách gom dữ liệu từng phòng)* ➔ `residual_gnn.py` & `team_gnn.py` *(hiểu cách mạng AI tinh chỉnh)* ➔ `train_ppo.py` *(hiểu cách train)*.
+4. **Bước 4 (5 phút) — Kết nối Kaggle của nhóm:**
+   * Hoàn tất xác minh SĐT + Danh tính (*Persona*) trên Kaggle và bấm **Accept** lời mời vào Team của nhóm.
+   * Xem 2 Notebook dùng chung của nhóm trên Kaggle:
+     * `SB2026 - Team Model Training (GPU)`: Dùng để bật GPU + Internet train ra trọng số `.pt`.
+     * `SB2026 - Team Official Submission`: Dùng để tắt Internet, gắn trọng số `.pt` và dán `kaggle_submit.py` bấm Submit.
+
+### Gợi ý chia 3 hướng cải tiến độc lập cho 3 thành viên (không đụng code nhau)
+* **Hướng A (Tối ưu Điều khiển Vật lý & Năng lượng):** Cải tiến `team_v1.py` (hoặc viết `team_v2.py`) — tối ưu căn sát biên nhiệt độ theo mùa, tối ưu tỷ lệ gió tươi `Economizer` và giảm điện quạt/bơm giờ cao điểm.
+* **Hướng B (Nâng cấp Kiến trúc Đồ thị & Chuỗi thời gian):** Nâng cấp `feature_extractor.py` và `residual_gnn.py` — thêm cạnh truyền nhiệt giữa các phòng kề vách nhau từ `zone_map`, thêm lớp nhớ lịch sử `GRU`/`Attention` để tự nhận diện độ dày tường tòa nhà mới.
+* **Hướng C (Mở rộng Dữ liệu & Chiến lược Huấn luyện RL):** Nâng cấp `train_ppo.py` — dùng `run_floor_generator.py` sinh thêm 20–50 tòa nhà mới để train chống overfit, thử nghiệm tinh chỉnh cả nhánh làm mát khi train dài 200–500 vòng trên GPU Kaggle.
+
+---
+
+## 8. Quy Tắc Phối Hợp Git Cho Nhóm 3 Người
 
 1. **Tuyệt đối giữ repo ở chế độ `Private`:** Không fork công khai hay copy code sang repo Public (vi phạm luật *Private Sharing* của Kaggle sẽ bị loại cả đội).
 2. **Không code thẳng trên nhánh `main`:**
