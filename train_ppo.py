@@ -528,6 +528,67 @@ class ParallelEnvPool:
                 p.terminate()
 
 
+def evaluate_hybrid_log_prob_sequence(
+    model: ResidualHeteroGNN,
+    out: dict[str, torch.Tensor],
+    act_ahu_raw_seq: torch.Tensor,
+    act_water_raw_seq: torch.Tensor,
+    act_zone_raw_seq: torch.Tensor,
+    act_ahu_disc_seq: torch.Tensor,
+    act_hws_disc_seq: torch.Tensor,
+    unlock_discrete: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tính đồng loạt vector log_prob (T,) & entropy (T,) cho cả chuỗi T bước trên GPU."""
+    std_ahu = torch.exp(model.ahu_log_std.clamp(-3.5, -1.2))
+    std_water = torch.exp(model.water_log_std.clamp(-3.5, -1.2))
+    std_zone = torch.exp(model.zone_log_std.clamp(-3.5, -1.2))
+
+    dist_ahu = Normal(out["ahu_cont_mean"], std_ahu)
+    dist_water = Normal(out["water_cont_mean"], std_water)
+    dist_zone = Normal(out["zone_cont_mean"], std_zone)
+
+    z_lp = dist_zone.log_prob(act_zone_raw_seq)
+    z_ent = dist_zone.entropy()
+
+    lp_sum = z_lp[:, :, 0].mean(dim=-1)
+    ent_sum = z_ent[:, :, 0].mean(dim=-1)
+    num_parts = torch.ones_like(lp_sum)
+
+    ahu_on_mask = act_ahu_disc_seq > 0.5
+    ahu_on_f = ahu_on_mask.to(lp_sum.dtype)
+    ahu_on_cnt = ahu_on_f.sum(dim=-1)
+    has_ahu = (ahu_on_cnt > 0.0).to(lp_sum.dtype)
+
+    ahu_lp_per_k = dist_ahu.log_prob(act_ahu_raw_seq).mean(dim=-1)
+    ahu_ent_per_k = dist_ahu.entropy().mean(dim=-1)
+    lp_sum = lp_sum + has_ahu * (ahu_lp_per_k * ahu_on_f).sum(dim=-1) / ahu_on_cnt.clamp(min=1.0)
+    ent_sum = ent_sum + has_ahu * (ahu_ent_per_k * ahu_on_f).sum(dim=-1) / ahu_on_cnt.clamp(min=1.0)
+    num_parts = num_parts + has_ahu
+
+    hws_on_f = (act_hws_disc_seq > 0.5).to(lp_sum.dtype)
+    w_lp = dist_water.log_prob(act_water_raw_seq).mean(dim=-1)
+    w_ent = dist_water.entropy().mean(dim=-1)
+    z_r1_lp = z_lp[:, :, 1].mean(dim=-1)
+    z_r1_ent = z_ent[:, :, 1].mean(dim=-1)
+
+    lp_sum = lp_sum + hws_on_f * (w_lp + z_r1_lp)
+    ent_sum = ent_sum + hws_on_f * (w_ent + z_r1_ent)
+    num_parts = num_parts + 2.0 * hws_on_f
+
+    if unlock_discrete:
+        dist_ahu_d = Bernoulli(logits=out["ahu_disc_logits"])
+        dist_hws_d = Bernoulli(logits=out["hws_disc_logit"])
+        lp_sum = (
+            lp_sum
+            + dist_ahu_d.log_prob(act_ahu_disc_seq).mean(dim=-1)
+            + dist_hws_d.log_prob(act_hws_disc_seq)
+        )
+        ent_sum = ent_sum + dist_ahu_d.entropy().mean(dim=-1) + dist_hws_d.entropy()
+        num_parts = num_parts + 2.0
+
+    return lp_sum / num_parts, ent_sum / num_parts
+
+
 def split_into_bptt_sequences(
     worker_trajs: list[list[dict[str, Any]]], seq_len: int = 16
 ) -> list[list[dict[str, Any]]]:
@@ -545,6 +606,33 @@ def split_into_bptt_sequences(
     return sequences
 
 
+def pack_bptt_sequence(seq: list[dict[str, Any]], device: torch.device) -> dict[str, torch.Tensor]:
+    """Đóng gói cả chuỗi T bước thành 1 bộ tensor trên GPU một lần duy nhất (tránh hàng vạn lần copy lẻ)."""
+    return {
+        "len": len(seq),
+        "global_seq": torch.from_numpy(np.stack([s["global_feat"] for s in seq])).to(device),
+        "ahu_seq": torch.from_numpy(np.stack([s["ahu_feats"] for s in seq])).to(device),
+        "zone_seq": torch.from_numpy(np.stack([s["zone_feats"] for s in seq])).to(device),
+        "zone_to_ahu": torch.from_numpy(seq[0]["zone_to_ahu"]).to(device),
+        "zone_edge_index": torch.from_numpy(seq[0]["zone_edge_index"]).to(device),
+        "base_ahu_cont_seq": torch.from_numpy(np.stack([s["base_ahu_cont"] for s in seq])).to(device),
+        "base_water_cont_seq": torch.from_numpy(np.stack([s["base_water_cont"] for s in seq])).to(device),
+        "base_zone_cont_seq": torch.from_numpy(np.stack([s["base_zone_cont"] for s in seq])).to(device),
+        "base_ahu_disc_seq": torch.from_numpy(np.stack([s["base_ahu_disc"] for s in seq])).to(device),
+        "base_hws_disc_seq": torch.tensor([s["base_hws_disc"] for s in seq], dtype=torch.float32, device=device),
+        "h_g_init": torch.from_numpy(seq[0]["h_g_in"]).to(device),
+        "h_a_init": torch.from_numpy(seq[0]["h_a_in"]).to(device),
+        "act_ahu_raw_seq": torch.from_numpy(np.stack([s["act_ahu_raw"] for s in seq])).to(device),
+        "act_water_raw_seq": torch.from_numpy(np.stack([s["act_water_raw"] for s in seq])).to(device),
+        "act_zone_raw_seq": torch.from_numpy(np.stack([s["act_zone_raw"] for s in seq])).to(device),
+        "act_ahu_disc_seq": torch.from_numpy(np.stack([s["act_ahu_disc"] for s in seq])).to(device),
+        "act_hws_disc_seq": torch.tensor([s["act_hws_disc"] for s in seq], dtype=torch.float32, device=device),
+        "old_lp_seq": torch.tensor([s["old_lp"] for s in seq], dtype=torch.float32, device=device),
+        "adv_seq": torch.tensor([s["norm_adv"] for s in seq], dtype=torch.float32, device=device),
+        "ret_seq": torch.tensor([s["ret"] for s in seq], dtype=torch.float32, device=device),
+    }
+
+
 def ppo_bptt_update(
     model: ResidualHeteroGNN,
     optimizer: torch.optim.Optimizer,
@@ -556,7 +644,7 @@ def ppo_bptt_update(
     seqs_per_minibatch: int = 4,
     clip_eps: float = 0.15,
 ) -> tuple[float, float]:
-    """Cập nhật Clipped PPO kèm lan truyền ngược qua thời gian (Truncated BPTT) trên GPU."""
+    """Cập nhật Clipped PPO kèm lan truyền ngược qua thời gian (Vectorized Truncated BPTT) trên GPU."""
     model.train()
     all_steps = [s for tr in worker_trajs for s in tr]
     advs = np.array([s["adv"] for s in all_steps], dtype=np.float32)
@@ -565,8 +653,9 @@ def ppo_bptt_update(
     for s in all_steps:
         s["norm_adv"] = (s["adv"] - adv_mean) / adv_std
 
-    sequences = split_into_bptt_sequences(worker_trajs, seq_len=seq_len)
-    seq_indices = list(range(len(sequences)))
+    raw_sequences = split_into_bptt_sequences(worker_trajs, seq_len=seq_len)
+    packed_sequences = [pack_bptt_sequence(seq, device) for seq in raw_sequences]
+    seq_indices = list(range(len(packed_sequences)))
 
     policy_losses: list[float] = []
     value_losses: list[float] = []
@@ -581,55 +670,41 @@ def ppo_bptt_update(
             step_count = 0
 
             for sid in mb_seq_ids:
-                seq = sequences[sid]
-                h_g = torch.from_numpy(seq[0]["h_g_in"]).to(device)
-                h_a = torch.from_numpy(seq[0]["h_a_in"]).to(device)
+                pseq = packed_sequences[sid]
+                out = model.forward_sequence(
+                    global_seq=pseq["global_seq"],
+                    ahu_seq=pseq["ahu_seq"],
+                    zone_seq=pseq["zone_seq"],
+                    zone_to_ahu=pseq["zone_to_ahu"],
+                    zone_edge_index=pseq["zone_edge_index"],
+                    base_ahu_cont_seq=pseq["base_ahu_cont_seq"],
+                    base_water_cont_seq=pseq["base_water_cont_seq"],
+                    base_zone_cont_seq=pseq["base_zone_cont_seq"],
+                    base_ahu_disc_seq=pseq["base_ahu_disc_seq"],
+                    base_hws_disc_seq=pseq["base_hws_disc_seq"],
+                    h_global_init=pseq["h_g_init"],
+                    h_ahu_init=pseq["h_a_init"],
+                )
 
-                # Các tensor tĩnh theo tòa nhà trong cùng 1 chuỗi
-                z2a_t = torch.from_numpy(seq[0]["zone_to_ahu"]).to(device)
-                ze_t = torch.from_numpy(seq[0]["zone_edge_index"]).to(device)
+                new_lp_seq, ent_seq = evaluate_hybrid_log_prob_sequence(
+                    model=model,
+                    out=out,
+                    act_ahu_raw_seq=pseq["act_ahu_raw_seq"],
+                    act_water_raw_seq=pseq["act_water_raw_seq"],
+                    act_zone_raw_seq=pseq["act_zone_raw_seq"],
+                    act_ahu_disc_seq=pseq["act_ahu_disc_seq"],
+                    act_hws_disc_seq=pseq["act_hws_disc_seq"],
+                    unlock_discrete=unlock_discrete,
+                )
 
-                for item in seq:
-                    out = model(
-                        global_feat=torch.from_numpy(item["global_feat"]).to(device),
-                        ahu_feats=torch.from_numpy(item["ahu_feats"]).to(device),
-                        zone_feats=torch.from_numpy(item["zone_feats"]).to(device),
-                        zone_to_ahu=z2a_t,
-                        zone_edge_index=ze_t,
-                        base_ahu_cont=torch.from_numpy(item["base_ahu_cont"]).to(device),
-                        base_water_cont=torch.from_numpy(item["base_water_cont"]).to(device),
-                        base_zone_cont=torch.from_numpy(item["base_zone_cont"]).to(device),
-                        base_ahu_disc=torch.from_numpy(item["base_ahu_disc"]).to(device),
-                        base_hws_disc=torch.tensor(item["base_hws_disc"], dtype=torch.float32, device=device),
-                        h_global_prev=h_g,
-                        h_ahu_prev=h_a,
-                    )
-                    h_g = out["h_global_next"]
-                    h_a = out["h_ahu_next"]
+                ratio = torch.exp((new_lp_seq - pseq["old_lp_seq"]).clamp(-5.0, 5.0))
+                surr1 = ratio * pseq["adv_seq"]
+                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * pseq["adv_seq"]
 
-                    new_lp, entropy = evaluate_hybrid_log_prob(
-                        model=model,
-                        out=out,
-                        act_ahu_raw=torch.from_numpy(item["act_ahu_raw"]).to(device),
-                        act_water_raw=torch.from_numpy(item["act_water_raw"]).to(device),
-                        act_zone_raw=torch.from_numpy(item["act_zone_raw"]).to(device),
-                        act_ahu_disc=torch.from_numpy(item["act_ahu_disc"]).to(device),
-                        act_hws_disc=torch.tensor(item["act_hws_disc"], dtype=torch.float32, device=device),
-                        unlock_discrete=unlock_discrete,
-                    )
-
-                    old_lp_t = torch.tensor(item["old_lp"], dtype=torch.float32, device=device)
-                    adv_t = torch.tensor(item["norm_adv"], dtype=torch.float32, device=device)
-                    ret_t = torch.tensor(item["ret"], dtype=torch.float32, device=device)
-
-                    ratio = torch.exp((new_lp - old_lp_t).clamp(-5.0, 5.0))
-                    surr1 = ratio * adv_t
-                    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
-
-                    p_loss_acc = p_loss_acc - torch.min(surr1, surr2)
-                    v_loss_acc = v_loss_acc + 0.5 * (out["value"] - ret_t).pow(2)
-                    ent_acc = ent_acc + entropy
-                    step_count += 1
+                p_loss_acc = p_loss_acc - torch.min(surr1, surr2).sum()
+                v_loss_acc = v_loss_acc + 0.5 * (out["values"] - pseq["ret_seq"]).pow(2).sum()
+                ent_acc = ent_acc + ent_seq.sum()
+                step_count += int(pseq["len"])
 
             denom = float(max(1, step_count))
             loss = (p_loss_acc + 0.5 * v_loss_acc - 0.003 * ent_acc) / denom
@@ -645,7 +720,30 @@ def ppo_bptt_update(
     return float(np.mean(policy_losses)), float(np.mean(value_losses))
 
 
+def _resolve_resume_files(resume_arg: Path | None, save_path: Path) -> tuple[Path | None, Path | None]:
+    """Trả về (train_ckpt_file, best_ckpt_file) từ đường dẫn file hoặc thư mục phiên trước."""
+    if resume_arg is not None and resume_arg.exists():
+        if resume_arg.is_dir():
+            latest_f = resume_arg / "residual_gnn_latest.pt"
+            best_f = resume_arg / "residual_gnn.pt"
+            train_f = latest_f if latest_f.exists() else (best_f if best_f.exists() else None)
+            return train_f, (best_f if best_f.exists() else train_f)
+        if resume_arg.name.endswith("_latest.pt"):
+            sibling_best = resume_arg.with_name(resume_arg.name[: -len("_latest.pt")] + ".pt")
+        else:
+            sibling_best = resume_arg.parent / "residual_gnn.pt"
+        return resume_arg, (sibling_best if sibling_best.exists() else resume_arg)
+
+    latest_local = save_path.with_name(save_path.stem + "_latest.pt")
+    if latest_local.exists():
+        return latest_local, (save_path if save_path.exists() else latest_local)
+    if save_path.exists():
+        return save_path, save_path
+    return None, None
+
+
 def main() -> None:
+    wall_start = time.time()
     parser = argparse.ArgumentParser(
         description="Train Full-Fidelity Spatio-Temporal Hybrid GNN-GRU with 4-Worker Parallel PPO"
     )
@@ -653,7 +751,7 @@ def main() -> None:
         "--epochs",
         type=float,
         default=1.0,
-        help="Số lượt quét trọn vẹn cả 36 kịch bản x 30 ngày (1.0 = 1,080 ngày = 311,040 bước)",
+        help="Số lượt quét trọn vẹn cả 36 kịch bản x 30 ngày trong phiên này (1.0 = 1,080 ngày = 311,040 bước)",
     )
     parser.add_argument(
         "--iters",
@@ -680,6 +778,18 @@ def main() -> None:
     )
     parser.add_argument("--eval-every", type=int, default=30, help="Chu kỳ chấm Validation 6 thành phố")
     parser.add_argument("--val-steps", type=int, default=576, help="Số bước chấm mỗi thành phố (576 = 2 ngày)")
+    parser.add_argument(
+        "--max-hours",
+        type=float,
+        default=11.0,
+        help="Tự động chấm Validation, lưu file và thoát sạch (Exit 0) trước mốc 12h của Kaggle (0 = tắt)",
+    )
+    parser.add_argument(
+        "--resume-from",
+        type=Path,
+        default=None,
+        help="Đường dẫn file .pt hoặc thư mục Output của phiên trước để train nối tiếp",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-path", type=Path, default=Path("checkpoints/residual_gnn.pt"))
     args = parser.parse_args()
@@ -690,7 +800,10 @@ def main() -> None:
     torch.manual_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"=== Huấn luyện Hybrid Spatio-Temporal GNN-GRU v4 | Device: {device} | Workers: {args.num_workers} ===")
+    print(
+        f"=== Huấn luyện Hybrid Spatio-Temporal GNN-GRU v4 | Device: {device} "
+        f"| Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h ==="
+    )
 
     # 1. Nạp đủ 30 kịch bản gốc + 6 kịch bản Minneapolis = 36 kịch bản
     base_30 = discover_config_dirs(Path("smart_buildings/training_scenarios"))
@@ -698,61 +811,104 @@ def main() -> None:
     all_36 = base_30 + minn_6
     print(f"Đã sẵn sàng {len(all_36)} kịch bản (30 gốc + {len(minn_6)} Minneapolis) -> Tổng 1,080 ngày (311,040 bước/epoch).")
 
-    worker_queues = partition_scenarios_balanced(all_36, args.num_workers, seed=args.seed)
     steps_per_iter = args.num_workers * args.rollout_steps
     iters_per_full_epoch = math.ceil((len(all_36) * 8640) / steps_per_iter)
     total_iters = args.iters if args.iters is not None else max(1, int(round(args.epochs * iters_per_full_epoch)))
     warmup_iters = int(round(total_iters * args.discrete_warmup_frac))
 
-    print(
-        f"Cấu hình chạy: {total_iters} vòng x ({args.num_workers} workers x {args.rollout_steps} bước = {steps_per_iter} bước/vòng) "
-        f"| Pha 1 (Warmup): vòng 1..{warmup_iters} | Pha 2 (Full Hybrid): vòng {warmup_iters + 1}..{total_iters}"
-    )
-
     model = ResidualHeteroGNN(hidden_dim=args.hidden_dim).to(device)
-    if args.save_path.exists():
-        try:
-            ckpt = torch.load(args.save_path, map_location=device, weights_only=True)
-            sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
-            model.load_state_dict(sd, strict=True)
-            print(f"Đã nạp tiếp trọng số tương thích v4 từ: {args.save_path}")
-        except RuntimeError:
-            print("Phát hiện file checkpoint phiên bản cũ khác kích thước -> Khởi tạo mới kiến trúc v4 (96-dim + GRU)!")
-
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, total_iters), eta_min=args.lr * 0.15
-    )
 
     args.save_path.parent.mkdir(parents=True, exist_ok=True)
     latest_path = args.save_path.with_name(args.save_path.stem + "_latest.pt")
 
+    prev_completed_iters = 0
+    resumed_successfully = False
+    resumed_best_val = -math.inf
+
+    train_ckpt_f, best_ckpt_f = _resolve_resume_files(args.resume_from, args.save_path)
+    if train_ckpt_f is not None:
+        try:
+            ckpt = torch.load(train_ckpt_f, map_location=device, weights_only=True)
+            sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+            model.load_state_dict(sd, strict=True)
+            if isinstance(ckpt, dict):
+                prev_completed_iters = int(ckpt.get("iter", 0))
+                if "optimizer_state_dict" in ckpt and prev_completed_iters > 0:
+                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                if bool(ckpt.get("unlock_discrete", False)) or prev_completed_iters > warmup_iters:
+                    warmup_iters = 0
+                if prev_completed_iters > 0:
+                    resumed_successfully = True
+                    print(
+                        f"Đã khôi phục nối tiếp từ {train_ckpt_f} (đã chạy {prev_completed_iters} vòng trước đó, "
+                        f"warmup_iters={warmup_iters})!"
+                    )
+                else:
+                    print(f"Đã nạp trọng số khởi tạo v4 (Iter 0) từ: {train_ckpt_f}")
+        except RuntimeError:
+            print("Phát hiện file checkpoint phiên bản cũ khác kích thước -> Khởi tạo mới kiến trúc v4 (96-dim + GRU)!")
+
+    # Khôi phục kỷ lục Best Validation từ phiên trước (nếu có) để không bao giờ ghi đè bằng bản kém hơn
+    if resumed_successfully and best_ckpt_f is not None and best_ckpt_f.exists():
+        try:
+            best_ckpt = torch.load(best_ckpt_f, map_location="cpu", weights_only=True)
+            if isinstance(best_ckpt, dict) and "model_state_dict" in best_ckpt:
+                if "best_val" in best_ckpt:
+                    resumed_best_val = float(best_ckpt["best_val"])
+                elif "val_mae" in best_ckpt:
+                    resumed_best_val = -abs(float(best_ckpt["val_mae"]))
+                if math.isfinite(resumed_best_val):
+                    if best_ckpt_f.resolve() != args.save_path.resolve():
+                        torch.save(best_ckpt, args.save_path)
+                    print(
+                        f"Đã bảo toàn kỷ lục Best Checkpoint phiên trước tại {args.save_path} "
+                        f"(6-City Val MAE = {abs(resumed_best_val):.5f})"
+                    )
+        except Exception as exc:
+            print(f"Lưu ý: không đọc được metadata best_ckpt ({exc}), sẽ đo lại từ đầu phiên.")
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, total_iters), eta_min=args.lr * 0.15
+    )
+
+    # Dịch hạt giống chia kịch bản theo số kịch bản đã học ở phiên trước để các Worker học tiếp kịch bản mới
+    effective_seed = args.seed + (prev_completed_iters // 30) * 17
+    worker_queues = partition_scenarios_balanced(all_36, args.num_workers, seed=effective_seed)
+
+    print(
+        f"Cấu hình phiên này: {total_iters} vòng x ({args.num_workers} workers x {args.rollout_steps} bước = {steps_per_iter} bước/vòng) "
+        f"| Pha 1 (Warmup): {warmup_iters} vòng | Pha 2 (Full Hybrid): {total_iters - warmup_iters} vòng"
+    )
+
     pool = ParallelEnvPool(
         worker_queues=worker_queues,
         hidden_dim=args.hidden_dim,
-        seed=args.seed,
+        seed=effective_seed,
     )
 
     try:
-        best_val = -math.inf
-        if args.eval_every > 0:
-            print(f"Đang đo mốc chuẩn ban đầu (Iter 0 = 100% TeamV1) trên 6 thành phố ({args.val_steps} bước/TP)...")
+        best_val = resumed_best_val
+        if args.eval_every > 0 and not math.isfinite(best_val):
+            init_unlock = warmup_iters == 0 and resumed_successfully
+            print(f"Đang đo mốc chuẩn ban đầu trên 6 thành phố ({args.val_steps} bước/TP)...")
             t_v0 = time.time()
             cpu_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
             best_val, breakdown = pool.evaluate_validation_parallel(
-                cpu_sd, VAL_6_CITIES, args.val_steps, unlock_discrete=False
+                cpu_sd, VAL_6_CITIES, args.val_steps, unlock_discrete=init_unlock
             )
             detail = " | ".join(f"{k}:{abs(v):.4f}" for k, v in sorted(breakdown.items()))
             print(
-                f"[Baseline Iter 0] 6-City Val MAE = {abs(best_val):.5f} ({time.time() - t_v0:.1f}s)\n  {detail}",
+                f"[Baseline Iter {prev_completed_iters}] 6-City Val MAE = {abs(best_val):.5f} ({time.time() - t_v0:.1f}s)\n  {detail}",
                 flush=True,
             )
             torch.save(
                 {
                     "model_state_dict": cpu_sd,
-                    "iter": 0,
+                    "iter": prev_completed_iters,
                     "val_mae": abs(best_val),
-                    "unlock_discrete": False,
+                    "best_val": float(best_val),
+                    "unlock_discrete": init_unlock,
                     "version": 4,
                 },
                 args.save_path,
@@ -760,10 +916,11 @@ def main() -> None:
 
         for it in range(1, total_iters + 1):
             t0 = time.time()
+            global_it = prev_completed_iters + it
             unlock_disc = it > warmup_iters
-            if it == warmup_iters + 1:
+            if warmup_iters > 0 and it == warmup_iters + 1:
                 print(
-                    f"\n>>> [PHA 2 KÍCH HOẠT @ Vòng {it}] Đã mở khóa 100% Hybrid Action (Bật/Tắt + Liên tục [-1, 1])! <<<\n",
+                    f"\n>>> [PHA 2 KÍCH HOẠT @ Vòng {global_it}] Đã mở khóa 100% Hybrid Action (Bật/Tắt + Liên tục [-1, 1])! <<<\n",
                     flush=True,
                 )
 
@@ -790,35 +947,21 @@ def main() -> None:
             mean_step_r = raw_ret_sum / max(1, total_steps_batch)
 
             updated_cpu_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-            torch.save(
-                {
-                    "model_state_dict": updated_cpu_sd,
-                    "iter": it,
-                    "unlock_discrete": unlock_disc,
-                    "version": 4,
-                },
-                latest_path,
-            )
-            if args.eval_every <= 0:
-                torch.save(
-                    {
-                        "model_state_dict": updated_cpu_sd,
-                        "iter": it,
-                        "unlock_discrete": unlock_disc,
-                        "version": 4,
-                    },
-                    args.save_path,
-                )
+            elapsed_h = (time.time() - wall_start) / 3600.0
+            hit_safe_stop = args.max_hours > 0 and elapsed_h >= args.max_hours and it < total_iters
 
             phase_str = "HYB" if unlock_disc else "WRM"
             short_tags = ", ".join(t.split("/")[-1] for t in tags)
             print(
-                f"[Iter {it:03d}/{total_iters:03d} | {phase_str}] r={mean_step_r:+.4f} "
-                f"| p={p_loss:+.4f} v={v_loss:.3f} | {dt:.1f}s | [{short_tags}]",
+                f"[Iter {it:03d}/{total_iters:03d} (all:{global_it}) | {phase_str} | {elapsed_h:.2f}h] "
+                f"r={mean_step_r:+.4f} | p={p_loss:+.4f} v={v_loss:.3f} | {dt:.1f}s | [{short_tags}]",
                 flush=True,
             )
 
-            if args.eval_every > 0 and (it % args.eval_every == 0 or it == total_iters):
+            should_eval = args.eval_every > 0 and (
+                it % args.eval_every == 0 or it == total_iters or hit_safe_stop
+            )
+            if should_eval:
                 t_ev = time.time()
                 val_r, breakdown = pool.evaluate_validation_parallel(
                     updated_cpu_sd, VAL_6_CITIES, args.val_steps, unlock_discrete=unlock_disc
@@ -829,26 +972,57 @@ def main() -> None:
                     torch.save(
                         {
                             "model_state_dict": updated_cpu_sd,
-                            "iter": it,
+                            "iter": global_it,
                             "val_mae": abs(best_val),
+                            "best_val": float(best_val),
                             "unlock_discrete": unlock_disc,
                             "version": 4,
                         },
                         args.save_path,
                     )
                     print(
-                        f"  ==> [NEW BEST @ Iter {it}] 6-City Val MAE = {abs(val_r):.5f} "
+                        f"  ==> [NEW BEST @ Iter {global_it}] 6-City Val MAE = {abs(val_r):.5f} "
                         f"({time.time() - t_ev:.1f}s) -> Đã lưu {args.save_path}!\n      {detail}",
                         flush=True,
                     )
                 else:
                     print(
-                        f"  --> [Val @ Iter {it}] 6-City Val MAE = {abs(val_r):.5f} "
+                        f"  --> [Val @ Iter {global_it}] 6-City Val MAE = {abs(val_r):.5f} "
                         f"(kỷ lục hiện tại {abs(best_val):.5f} | {time.time() - t_ev:.1f}s)\n      {detail}",
                         flush=True,
                     )
 
-        print(f"\nHoàn tất toàn bộ quá trình huấn luyện! Bản tốt nhất lưu tại: {args.save_path}")
+            torch.save(
+                {
+                    "model_state_dict": updated_cpu_sd,
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "iter": global_it,
+                    "best_val": float(best_val),
+                    "unlock_discrete": unlock_disc,
+                    "version": 4,
+                },
+                latest_path,
+            )
+            if args.eval_every <= 0:
+                torch.save(
+                    {
+                        "model_state_dict": updated_cpu_sd,
+                        "iter": global_it,
+                        "unlock_discrete": unlock_disc,
+                        "version": 4,
+                    },
+                    args.save_path,
+                )
+
+            if hit_safe_stop:
+                print(
+                    f"\n>>> [SAFE-STOP KÍCH HOẠT @ {elapsed_h:.2f}h >= {args.max_hours:.2f}h] "
+                    f"Đã chủ động lưu trọn vẹn kết quả tại Vòng {global_it} và dừng sạch trước giới hạn 12h của Kaggle! <<<",
+                    flush=True,
+                )
+                break
+
+        print(f"\nHoàn tất phiên huấn luyện! Bản tốt nhất lưu tại: {args.save_path} | Bản mới nhất: {latest_path}")
         if args.eval_every > 0:
             print(f"Kỷ lục 6-City Val MAE tốt nhất: {abs(best_val):.5f} (càng thấp càng tốt)")
     finally:
