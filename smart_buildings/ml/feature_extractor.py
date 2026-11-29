@@ -1,19 +1,36 @@
+"""Bộ trích xuất đặc trưng đồ thị không-thời gian đầy đủ 100% cảm biến (BuildingGraphExtractor v4).
+
+Nạp toàn bộ thông tin vật lý và cảm biến của Ban tổ chức:
+1. Toàn bộ cảm biến VAV (6/6), AHU (15/15), HWS (7/7), Occupancy, Comfort flags,
+   và đầy đủ 48 sóng hài thời gian `hod_sin/cos_000..011` + `dow_sin/cos_000..011`.
+2. Phân tích hình học từ `floor_plan` & `zone_map`:
+   - Diện tích thực tế từng phòng (`m^2`), tỷ lệ tiếp xúc tường bao ngoài trời (đón bức xạ/nhiệt),
+     và vị trí dọc chuẩn hóa trên sơ đồ đa tầng.
+   - Dựng danh sách cạnh truyền nhiệt trực tiếp `zone_edge_index (2, E)` giữa các phòng
+     chung vách ngăn nội thất (`Zone <-> Zone` spatial adjacency).
+3. Trích xuất cấu trúc hành động nền `base_cont`/`base_disc` để mạng GNN điều khiển toàn dải.
+"""
+
 from __future__ import annotations
 
 from collections import deque
+import math
 import re
 from typing import Any
 
 import numpy as np
+from scipy import ndimage
+
+from smart_buildings.smart_control.simulator import building_utils
 
 
-GLOBAL_DIM = 12
-AHU_DIM = 10
-ZONE_DIM = 10
+GLOBAL_DIM = 64
+AHU_DIM = 18
+ZONE_DIM = 16
 
 
 class BuildingGraphExtractor:
-    """Trích xuất đặc trưng O(1) tốc độ cao dùng bảng tra chỉ mục dựng sẵn 1 lần."""
+    """Trích xuất đồ thị dị thể đầy đủ cảm biến + cạnh vách ngăn không gian O(1)."""
 
     def __init__(self, building_meta_data: dict[str, Any]):
         self.meta = building_meta_data
@@ -29,21 +46,35 @@ class BuildingGraphExtractor:
         self.zone_t_mean = float(norm["zone_air_temperature_sensor"]["sample_mean"])
         self.zone_t_std = float(norm["zone_air_temperature_sensor"]["sample_std"])
 
-        # 1. Chỉ mục cảm biến cấp độ Toàn tòa nhà (Global & HWS)
+        # 1. Chỉ mục cảm biến Global, HWS (đủ 7 trường) & 48 sóng hài thời gian
         self.cmode_now_idx = self.name_to_idx.get("comfort_mode_now", -1)
         self.cmode_soon_idx = self.name_to_idx.get("comfort_mode_soon", -1)
         self.occ_idx = self.name_to_idx.get("num_occupants", -1)
-        self.hod_sin_idx = self.name_to_idx.get("hod_sin_000", -1)
-        self.hod_cos_idx = self.name_to_idx.get("hod_cos_000", -1)
-        self.dow_sin_idx = self.name_to_idx.get("dow_sin_000", -1)
-        self.dow_cos_idx = self.name_to_idx.get("dow_cos_000", -1)
-        self.hws_temp_idx = self.name_to_idx.get(
-            "hws_supply_water_temperature_sensor", -1
-        )
-        self.hws_run_idx = self.name_to_idx.get("hws_run_status", -1)
 
-        # 2. Chỉ mục cảm biến & hành động cấp độ AHU và Zone
-        self.temp_indices = list(building_meta_data["temp_indices"])
+        self.hws_temp_sensor_idx = self.name_to_idx.get("hws_supply_water_temperature_sensor", -1)
+        self.hws_temp_sp_idx = self.name_to_idx.get("hws_supply_water_temperature_setpoint", -1)
+        self.hws_dp_sensor_idx = self.name_to_idx.get("hws_differential_pressure_sensor", -1)
+        self.hws_dp_sp_idx = self.name_to_idx.get("hws_differential_pressure_setpoint", -1)
+        self.hws_heat_req_idx = self.name_to_idx.get("hws_heating_request_count", -1)
+        self.hws_run_status_idx = self.name_to_idx.get("hws_run_status", -1)
+        self.hws_run_cmd_idx = self.name_to_idx.get("hws_supervisor_run_command", -1)
+
+        time_fields = (
+            [f"hod_cos_{i:03d}" for i in range(12)]
+            + [f"hod_sin_{i:03d}" for i in range(12)]
+            + [f"dow_cos_{i:03d}" for i in range(12)]
+            + [f"dow_sin_{i:03d}" for i in range(12)]
+        )
+        self.time_harmonic_idx = np.array(
+            [self.name_to_idx.get(fn, -1) for fn in time_fields], dtype=np.int32
+        )
+
+        # 2. Chỉ mục hành động chuẩn hóa của tòa nhà
+        self.n_discrete = int(building_meta_data["n_discrete_action"])
+        self.n_continuous = int(building_meta_data["n_continuous_action"])
+        self.water_discrete_idx = self.n_discrete - 1
+
+        raw_temp_idx = list(building_meta_data["temp_indices"])
         self.pressure_indices = list(building_meta_data["pressure_indices"])
         self.recirc_indices = list(building_meta_data["recirculation_indices"])
         self.water_indices = list(building_meta_data["water_indices"])
@@ -51,43 +82,46 @@ class BuildingGraphExtractor:
 
         ahu_assignments = building_meta_data["ahu_zone_assignments"]
         ahu_ids = sorted(ahu_assignments.keys(), key=self._num_suffix)
-        self.n_ahu = min(len(self.temp_indices), len(ahu_ids))
+        self.n_ahu = min(len(raw_temp_idx), len(ahu_ids))
         self.ahu_ids = ahu_ids[: self.n_ahu]
+        self.temp_indices = raw_temp_idx[: self.n_ahu]
 
-        self._ahu_sat_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_sp_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_recirc_obs_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_flow_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_run_obs_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_oat_idx = np.full(self.n_ahu, -1, dtype=np.int32)
+        # 3. Đủ 15 trường cảm biến cho mỗi cụm AHU
+        ahu_suffixes = [
+            "supply_air_temperature_sensor",
+            "supply_air_temperature_setpoint",
+            "supply_air_static_pressure_sensor",
+            "supply_air_static_pressure_setpoint",
+            "supply_air_flowrate_sensor",
+            "supply_air_flowrate_setpoint",
+            "outside_air_flowrate_sensor",
+            "outside_air_temperature_sensor",
+            "recirculation_percentage_command",
+            "cooling_request_count",
+            "supply_fan_speed_percentage_command",
+            "discharge_fan_speed_percentage_command",
+            "supply_fan_run_command",
+            "exhaust_fan_run_command",
+            "supervisor_run_command",
+        ]
+        self._ahu_field_idx = np.full((self.n_ahu, len(ahu_suffixes)), -1, dtype=np.int32)
 
-        zone_temp_idx_list: list[int] = []
-        zone_damper_obs_list: list[int] = []
-        zone_reheat_obs_list: list[int] = []
-        zone_damper_act_list: list[int] = []
-        zone_reheat_act_list: list[int] = []
-        zone_to_ahu_list: list[int] = []
+        # 4. Đủ 6 trường cảm biến cho mỗi VAV / Zone
+        zone_room_names: list[str] = []
+        z_temp_idx: list[int] = []
+        z_heat_sp_idx: list[int] = []
+        z_cool_sp_idx: list[int] = []
+        z_damper_obs: list[int] = []
+        z_reheat_obs: list[int] = []
+        z_flow_sp_obs: list[int] = []
+        z_damper_act: list[int] = []
+        z_reheat_act: list[int] = []
+        z_to_ahu: list[int] = []
 
         for k, ahu_id in enumerate(self.ahu_ids):
             p = f"ahs_{ahu_id}_"
-            self._ahu_sat_idx[k] = self.name_to_idx.get(
-                p + "supply_air_temperature_sensor", -1
-            )
-            self._ahu_sp_idx[k] = self.name_to_idx.get(
-                p + "supply_air_static_pressure_sensor", -1
-            )
-            self._ahu_recirc_obs_idx[k] = self.name_to_idx.get(
-                p + "recirculation_percentage_command", -1
-            )
-            self._ahu_flow_idx[k] = self.name_to_idx.get(
-                p + "supply_air_flowrate_sensor", -1
-            )
-            self._ahu_run_obs_idx[k] = self.name_to_idx.get(
-                p + "supervisor_run_command", -1
-            )
-            self._ahu_oat_idx[k] = self.name_to_idx.get(
-                p + "outside_air_temperature_sensor", -1
-            )
+            for f_i, suf in enumerate(ahu_suffixes):
+                self._ahu_field_idx[k, f_i] = self.name_to_idx.get(p + suf, -1)
 
             for room in ahu_assignments[ahu_id]:
                 vav_id = room.replace("room_", "VAV_")
@@ -95,36 +129,67 @@ class BuildingGraphExtractor:
                 if t_field not in self.name_to_idx:
                     continue
                 act_dict = self.zone_action_map.get(vav_id, {})
-                zone_temp_idx_list.append(self.name_to_idx[t_field])
-                zone_damper_obs_list.append(
+                zone_room_names.append(room)
+                z_temp_idx.append(self.name_to_idx[t_field])
+                z_heat_sp_idx.append(
+                    self.name_to_idx.get(
+                        f"{vav_id}_zone_air_heating_temperature_setpoint_sensor", -1
+                    )
+                )
+                z_cool_sp_idx.append(
+                    self.name_to_idx.get(
+                        f"{vav_id}_zone_air_cooling_temperature_setpoint_sensor", -1
+                    )
+                )
+                z_damper_obs.append(
                     self.name_to_idx.get(
                         f"{vav_id}_supply_air_damper_percentage_command", -1
                     )
                 )
-                zone_reheat_obs_list.append(
+                z_reheat_obs.append(
                     self.name_to_idx.get(
                         f"{vav_id}_reheat_valve_percentage_command", -1
                     )
                 )
-                zone_damper_act_list.append(
+                z_flow_sp_obs.append(
+                    self.name_to_idx.get(
+                        f"{vav_id}_supply_air_flowrate_setpoint", -1
+                    )
+                )
+                z_damper_act.append(
                     act_dict.get("supply_air_damper_percentage_command", -1)
                 )
-                zone_reheat_act_list.append(
+                z_reheat_act.append(
                     act_dict.get("reheat_valve_percentage_command", -1)
                 )
-                zone_to_ahu_list.append(k)
+                z_to_ahu.append(k)
 
-        self.n_zones = len(zone_temp_idx_list)
-        self.zone_temp_obs_idx = np.array(zone_temp_idx_list, dtype=np.int32)
-        self.zone_damper_obs_idx = np.array(zone_damper_obs_list, dtype=np.int32)
-        self.zone_reheat_obs_idx = np.array(zone_reheat_obs_list, dtype=np.int32)
-        self.zone_damper_act_idx = np.array(zone_damper_act_list, dtype=np.int32)
-        self.zone_reheat_act_idx = np.array(zone_reheat_act_list, dtype=np.int32)
-        self.zone_to_ahu = np.array(zone_to_ahu_list, dtype=np.int64)
+        self.n_zones = len(z_temp_idx)
+        self.zone_room_names = zone_room_names
+        self.zone_temp_obs_idx = np.array(z_temp_idx, dtype=np.int32)
+        self.zone_heat_sp_idx = np.array(z_heat_sp_idx, dtype=np.int32)
+        self.zone_cool_sp_idx = np.array(z_cool_sp_idx, dtype=np.int32)
+        self.zone_damper_obs_idx = np.array(z_damper_obs, dtype=np.int32)
+        self.zone_reheat_obs_idx = np.array(z_reheat_obs, dtype=np.int32)
+        self.zone_flow_sp_idx = np.array(z_flow_sp_obs, dtype=np.int32)
+        self.zone_damper_act_idx = np.array(z_damper_act, dtype=np.int32)
+        self.zone_reheat_act_idx = np.array(z_reheat_act, dtype=np.int32)
+        self.zone_to_ahu = np.array(z_to_ahu, dtype=np.int64)
 
-        # Số lượng phòng thuộc mỗi AHU (tránh chia cho 0)
         self.ahu_zone_counts = np.maximum(
             1.0, np.bincount(self.zone_to_ahu, minlength=self.n_ahu).astype(np.float32)
+        )
+
+        # 5. Phân tích hình học mặt bằng & dựng đồ thị cạnh vách ngăn Zone <-> Zone
+        (
+            self.zone_area_norm,
+            self.zone_ext_ratio,
+            self.zone_pos_norm,
+            self.zone_edge_index,
+        ) = self._build_spatial_topology(
+            building_meta_data.get("floor_plan"),
+            building_meta_data.get("zone_map"),
+            zone_room_names,
         )
 
         self._prev_zone_temps: np.ndarray | None = None
@@ -135,15 +200,200 @@ class BuildingGraphExtractor:
         m = re.search(r"(\d+)", name)
         return int(m.group(1)) if m else 0
 
+    @staticmethod
+    def _build_spatial_topology(
+        floor_plan: np.ndarray | None,
+        zone_map: np.ndarray | None,
+        zone_room_names: list[str],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Tính diện tích phòng, tỷ lệ vách nắng ngoài trời và cạnh truyền nhiệt vách ngăn."""
+        n_zones = len(zone_room_names)
+        area_norm = np.ones(n_zones, dtype=np.float32) * 0.5
+        ext_ratio = np.zeros(n_zones, dtype=np.float32)
+        pos_norm = np.linspace(0.0, 1.0, max(1, n_zones), dtype=np.float32)[:n_zones]
+        empty_edges = np.zeros((2, 0), dtype=np.int64)
+
+        if floor_plan is None or n_zones == 0:
+            return area_norm, ext_ratio, pos_norm, empty_edges
+
+        try:
+            fp_arr = np.asarray(floor_plan)
+            zm_arr = np.asarray(zone_map) if zone_map is not None else fp_arr
+            room_dict, ext_walls, _, ext_space, _ = (
+                building_utils.construct_building_data_types(fp_arr, zm_arr)
+            )
+        except Exception:
+            return area_norm, ext_ratio, pos_norm, empty_edges
+
+        h_grid, w_grid = ext_walls.shape
+        zone_grid = np.full((h_grid, w_grid), -1, dtype=np.int32)
+        ext_wall_dilated = ndimage.binary_dilation(ext_walls != 0, iterations=2)
+        ext_space_mask = ext_space != 0
+
+        for z_idx, r_name in enumerate(zone_room_names):
+            coords = room_dict.get(r_name)
+            if not coords:
+                continue
+            rc = np.asarray(coords, dtype=np.int32)
+            rows, cols = rc[:, 0], rc[:, 1]
+            zone_grid[rows, cols] = z_idx
+
+            # Mỗi ô CV kích thước 20cm x 20cm = 0.04 m2
+            area_m2 = float(len(coords)) * 0.04
+            area_norm[z_idx] = min(3.0, area_m2 / 50.0)
+
+            ext_touch = float(ext_wall_dilated[rows, cols].sum())
+            perim_ref = max(1.0, 4.0 * math.sqrt(float(len(coords))))
+            ext_ratio[z_idx] = min(2.0, ext_touch / perim_ref)
+            pos_norm[z_idx] = float(rows.mean()) / max(1.0, float(h_grid))
+
+        # Tìm các cặp phòng chia sẻ vách ngăn nội thất (độ dày tường ngăn 1..3 CVs)
+        edge_set: set[tuple[int, int]] = set()
+        for shift in (1, 2, 3, 4):
+            if shift < w_grid:
+                u = zone_grid[:, :-shift]
+                v = zone_grid[:, shift:]
+                mid = ~ext_space_mask[:, shift // 2 : w_grid - (shift - shift // 2)]
+                mask = (u >= 0) & (v >= 0) & (u != v) & mid
+                if np.any(mask):
+                    pairs = np.stack([u[mask], v[mask]], axis=-1)
+                    for a, b in np.unique(pairs, axis=0):
+                        edge_set.add((int(a), int(b)))
+                        edge_set.add((int(b), int(a)))
+
+            if shift < h_grid:
+                u = zone_grid[:-shift, :]
+                v = zone_grid[shift:, :]
+                mid = ~ext_space_mask[shift // 2 : h_grid - (shift - shift // 2), :]
+                mask = (u >= 0) & (v >= 0) & (u != v) & mid
+                if np.any(mask):
+                    pairs = np.stack([u[mask], v[mask]], axis=-1)
+                    for a, b in np.unique(pairs, axis=0):
+                        edge_set.add((int(a), int(b)))
+                        edge_set.add((int(b), int(a)))
+
+        if not edge_set:
+            return area_norm, ext_ratio, pos_norm, empty_edges
+
+        sorted_edges = sorted(edge_set)
+        edge_index = np.array(sorted_edges, dtype=np.int64).T  # (2, E)
+        return area_norm, ext_ratio, pos_norm, edge_index
+
     def _safe_read(self, obs: np.ndarray, idx: int, default: float = 0.0) -> float:
         return float(obs[idx]) if idx >= 0 else default
+
+    def _safe_vec(self, obs: np.ndarray, idx_arr: np.ndarray, default: float = 0.0) -> np.ndarray:
+        return np.where(
+            idx_arr >= 0, obs[np.maximum(0, idx_arr)], default
+        ).astype(np.float32)
 
     def reset_state(self) -> None:
         self._prev_zone_temps = None
         self._oat_history.clear()
 
+    def decompose_base_action(
+        self, base_act: dict[str, np.ndarray]
+    ) -> dict[str, np.ndarray]:
+        """Tách hành động nền TeamV1 thành các tensor theo thực thể (AHU, Water, Zone)."""
+        cont = base_act["continuous_action"]
+        disc = base_act["discrete_action"]
+
+        base_ahu_cont = np.zeros((self.n_ahu, 3), dtype=np.float32)
+        for k in range(self.n_ahu):
+            base_ahu_cont[k, 0] = cont[self.temp_indices[k]]
+            base_ahu_cont[k, 1] = cont[self.pressure_indices[k]] if k < len(self.pressure_indices) else -1.0
+            base_ahu_cont[k, 2] = cont[self.recirc_indices[k]] if k < len(self.recirc_indices) else 1.0
+
+        base_water_cont = np.array(
+            [
+                cont[self.water_indices[0]] if self.water_indices else -1.0,
+                cont[self.pressure_indices[-1]]
+                if len(self.pressure_indices) > self.n_ahu
+                else -1.0,
+            ],
+            dtype=np.float32,
+        )
+
+        base_zone_cont = np.full((self.n_zones, 2), -1.0, dtype=np.float32)
+        valid_d = self.zone_damper_act_idx >= 0
+        base_zone_cont[valid_d, 0] = cont[self.zone_damper_act_idx[valid_d]]
+        valid_r = self.zone_reheat_act_idx >= 0
+        base_zone_cont[valid_r, 1] = cont[self.zone_reheat_act_idx[valid_r]]
+
+        base_ahu_disc = disc[: self.n_ahu].astype(np.float32)
+        base_hws_disc = np.float32(
+            disc[self.water_discrete_idx]
+            if 0 <= self.water_discrete_idx < self.n_discrete
+            else 0.0
+        )
+
+        return {
+            "base_ahu_cont": base_ahu_cont,
+            "base_water_cont": base_water_cont,
+            "base_zone_cont": base_zone_cont,
+            "base_ahu_disc": base_ahu_disc,
+            "base_hws_disc": base_hws_disc,
+        }
+
+    def compose_env_action(
+        self,
+        base_act: dict[str, np.ndarray],
+        ahu_cont: np.ndarray,
+        water_cont: np.ndarray,
+        zone_cont: np.ndarray,
+        ahu_disc: np.ndarray,
+        hws_disc: int,
+    ) -> dict[str, np.ndarray]:
+        """Ghép các hành động thực thể thành dictionary hành động hợp lệ cho Simulator."""
+        cont = base_act["continuous_action"].copy()
+        disc = base_act["discrete_action"].copy()
+
+        for k in range(self.n_ahu):
+            disc[k] = int(ahu_disc[k])
+            if disc[k] == 0:
+                cont[self.temp_indices[k]] = -1.0
+                if k < len(self.pressure_indices):
+                    cont[self.pressure_indices[k]] = -1.0
+                if k < len(self.recirc_indices):
+                    cont[self.recirc_indices[k]] = 1.0
+            else:
+                cont[self.temp_indices[k]] = ahu_cont[k, 0]
+                if k < len(self.pressure_indices):
+                    cont[self.pressure_indices[k]] = ahu_cont[k, 1]
+                if k < len(self.recirc_indices):
+                    cont[self.recirc_indices[k]] = ahu_cont[k, 2]
+
+        hws_on = bool(hws_disc == 1)
+        if 0 <= self.water_discrete_idx < self.n_discrete:
+            disc[self.water_discrete_idx] = 1 if hws_on else 0
+
+        if hws_on:
+            if self.water_indices:
+                cont[self.water_indices[0]] = water_cont[0]
+            if len(self.pressure_indices) > self.n_ahu:
+                cont[self.pressure_indices[-1]] = water_cont[1]
+        else:
+            if self.water_indices:
+                cont[self.water_indices[0]] = -1.0
+            if len(self.pressure_indices) > self.n_ahu:
+                cont[self.pressure_indices[-1]] = -1.0
+
+        valid_d = self.zone_damper_act_idx >= 0
+        cont[self.zone_damper_act_idx[valid_d]] = zone_cont[valid_d, 0]
+
+        valid_r = self.zone_reheat_act_idx >= 0
+        if hws_on:
+            cont[self.zone_reheat_act_idx[valid_r]] = zone_cont[valid_r, 1]
+        else:
+            cont[self.zone_reheat_act_idx[valid_r]] = -1.0
+
+        return {
+            "continuous_action": np.clip(cont, -1.0, 1.0).astype(np.float32),
+            "discrete_action": np.clip(disc, 0, 1).astype(np.int32),
+        }
+
     def extract(self, obs: np.ndarray) -> dict[str, np.ndarray]:
-        """Trích xuất đồ thị đặc trưng chuẩn hóa tại bước thời gian hiện tại."""
+        """Trích xuất toàn bộ đồ thị đặc trưng tại bước hiện tại."""
         cmode_now = self._safe_read(obs, self.cmode_now_idx, 0.0)
         cmode_soon = self._safe_read(obs, self.cmode_soon_idx, 0.0)
         low_k, high_k = (
@@ -152,13 +402,12 @@ class BuildingGraphExtractor:
             else self.eco_window
         )
 
-        # Nhiệt độ ngoài trời & xu hướng biến thiên 1 giờ (12 bước)
-        oat_idx0 = int(self._ahu_oat_idx[0]) if self.n_ahu > 0 else -1
+        oat_idx0 = int(self._ahu_field_idx[0, 7]) if self.n_ahu > 0 else -1
         oat_k = self._safe_read(obs, oat_idx0, 293.0)
         self._oat_history.append(oat_k)
         oat_delta_1h = oat_k - self._oat_history[0]
 
-        # 1. Đặc trưng từng Zone: (V, 10)
+        # 1. Đặc trưng Zone: (V, 16) — Đủ 6 cảm biến VAV + vận tốc nhiệt + hình học mặt bằng
         z_temps_k = obs[self.zone_temp_obs_idx] * self.zone_t_std + self.zone_t_mean
         if self._prev_zone_temps is None:
             z_dt = np.zeros_like(z_temps_k)
@@ -170,12 +419,11 @@ class BuildingGraphExtractor:
         hot_excess = np.maximum(0.0, z_temps_k - high_k)
         band_center = 0.5 * (low_k + high_k)
 
-        z_damper = np.where(
-            self.zone_damper_obs_idx >= 0, obs[np.maximum(0, self.zone_damper_obs_idx)], -0.8
-        )
-        z_reheat = np.where(
-            self.zone_reheat_obs_idx >= 0, obs[np.maximum(0, self.zone_reheat_obs_idx)], -1.0
-        )
+        z_heat_sp = (self._safe_vec(obs, self.zone_heat_sp_idx, low_k) - 292.0) / 5.0
+        z_cool_sp = (self._safe_vec(obs, self.zone_cool_sp_idx, high_k) - 297.0) / 5.0
+        z_damper = self._safe_vec(obs, self.zone_damper_obs_idx, -0.8)
+        z_reheat = self._safe_vec(obs, self.zone_reheat_obs_idx, -1.0)
+        z_flow_sp = self._safe_vec(obs, self.zone_flow_sp_idx, 2.0) / 2.5
 
         zone_feats = np.stack(
             [
@@ -184,8 +432,14 @@ class BuildingGraphExtractor:
                 cold_shortfall / 5.0,
                 hot_excess / 5.0,
                 z_dt * 2.0,
+                z_heat_sp,
+                z_cool_sp,
                 z_damper,
                 z_reheat,
+                z_flow_sp,
+                self.zone_area_norm,
+                self.zone_ext_ratio,
+                self.zone_pos_norm,
                 np.full(self.n_zones, (oat_k - 295.0) / 15.0, dtype=np.float32),
                 np.full(self.n_zones, cmode_now, dtype=np.float32),
                 np.full(self.n_zones, cmode_soon, dtype=np.float32),
@@ -193,7 +447,13 @@ class BuildingGraphExtractor:
             axis=-1,
         ).astype(np.float32)
 
-        # 2. Tổng hợp thống kê từ các Zone lên cụm AHU cha: (K, 10)
+        # 2. Đặc trưng AHU: (K, 18) — Đủ 15 cảm biến AHU + 3 thống kê gom từ Zone con
+        ahu_raw = np.where(
+            self._ahu_field_idx >= 0,
+            obs[np.maximum(0, self._ahu_field_idx)],
+            0.0,
+        ).astype(np.float32)
+
         ahu_mean_t = np.zeros(self.n_ahu, dtype=np.float32)
         ahu_max_cold = np.zeros(self.n_ahu, dtype=np.float32)
         ahu_max_hot = np.zeros(self.n_ahu, dtype=np.float32)
@@ -202,78 +462,61 @@ class BuildingGraphExtractor:
         np.maximum.at(ahu_max_cold, self.zone_to_ahu, cold_shortfall / 5.0)
         np.maximum.at(ahu_max_hot, self.zone_to_ahu, hot_excess / 5.0)
 
-        ahu_sat = np.where(
-            self._ahu_sat_idx >= 0,
-            (obs[np.maximum(0, self._ahu_sat_idx)] - 295.0) / 10.0,
-            0.0,
-        )
-        ahu_sp = np.where(
-            self._ahu_sp_idx >= 0,
-            obs[np.maximum(0, self._ahu_sp_idx)] / 2000.0,
-            0.0,
-        )
-        ahu_recirc = np.where(
-            self._ahu_recirc_obs_idx >= 0,
-            obs[np.maximum(0, self._ahu_recirc_obs_idx)],
-            0.5,
-        )
-        ahu_flow = np.where(
-            self._ahu_flow_idx >= 0,
-            obs[np.maximum(0, self._ahu_flow_idx)] / 20.0,
-            0.0,
-        )
-        ahu_run = np.where(
-            self._ahu_run_obs_idx >= 0,
-            obs[np.maximum(0, self._ahu_run_obs_idx)],
-            0.0,
-        )
-
         ahu_feats = np.stack(
             [
-                ahu_sat,
-                ahu_sp,
-                ahu_recirc,
-                ahu_flow,
-                ahu_run,
-                np.full(self.n_ahu, (oat_k - 295.0) / 15.0, dtype=np.float32),
+                (ahu_raw[:, 0] - 295.0) / 10.0,  # supply_air_temperature_sensor
+                (ahu_raw[:, 1] - 295.0) / 10.0,  # supply_air_temperature_setpoint
+                ahu_raw[:, 2] / 2000.0,          # static_pressure_sensor
+                ahu_raw[:, 3] / 2000.0,          # static_pressure_setpoint
+                ahu_raw[:, 4] / 20.0,            # supply_air_flowrate_sensor
+                ahu_raw[:, 5] / 20.0,            # supply_air_flowrate_setpoint
+                ahu_raw[:, 6] / 15.0,            # outside_air_flowrate_sensor
+                (ahu_raw[:, 7] - 295.0) / 15.0,  # outside_air_temperature_sensor
+                ahu_raw[:, 8],                   # recirculation_percentage_command
+                ahu_raw[:, 9] / 20.0,            # cooling_request_count
+                ahu_raw[:, 10],                  # supply_fan_speed_percentage
+                ahu_raw[:, 11],                  # discharge_fan_speed_percentage
+                ahu_raw[:, 12],                  # supply_fan_run_command
+                ahu_raw[:, 13],                  # exhaust_fan_run_command
+                ahu_raw[:, 14],                  # supervisor_run_command
                 ahu_mean_t,
                 ahu_max_cold,
                 ahu_max_hot,
-                self.ahu_zone_counts / 15.0,
             ],
             axis=-1,
         ).astype(np.float32)
 
-        # 3. Đặc trưng Global / HWS: (12,)
-        hws_t = (self._safe_read(obs, self.hws_temp_idx, 310.0) - 330.0) / 20.0
-        hws_run = self._safe_read(obs, self.hws_run_idx, 0.0)
-        occ = float(np.clip(self._safe_read(obs, self.occ_idx, 0.0), -1.0, 150.0)) / 100.0
-        hod_sin = self._safe_read(obs, self.hod_sin_idx, 0.0)
-        hod_cos = self._safe_read(obs, self.hod_cos_idx, 1.0)
-        dow_sin = self._safe_read(obs, self.dow_sin_idx, 0.0)
-        dow_cos = self._safe_read(obs, self.dow_cos_idx, 1.0)
+        # 3. Đặc trưng Global: (64,) — Đủ 7 cảm biến HWS + 9 ngữ cảnh + 48 sóng hài thời gian
+        occ = float(np.clip(self._safe_read(obs, self.occ_idx, 0.0), -1.0, 200.0)) / 100.0
+        harmonics = self._safe_vec(obs, self.time_harmonic_idx, 0.0)
 
-        global_feat = np.array(
+        header = np.array(
             [
+                (self._safe_read(obs, self.hws_temp_sensor_idx, 310.0) - 330.0) / 20.0,
+                (self._safe_read(obs, self.hws_temp_sp_idx, 310.0) - 330.0) / 20.0,
+                self._safe_read(obs, self.hws_dp_sensor_idx, 0.0) / 20.0,
+                self._safe_read(obs, self.hws_dp_sp_idx, 0.0) / 20.0,
+                self._safe_read(obs, self.hws_heat_req_idx, 0.0) / 50.0,
+                self._safe_read(obs, self.hws_run_status_idx, 0.0),
+                self._safe_read(obs, self.hws_run_cmd_idx, 0.0),
                 (oat_k - 295.0) / 15.0,
                 oat_delta_1h / 5.0,
-                hws_t,
-                hws_run,
                 cmode_now,
                 cmode_soon,
                 occ,
-                hod_sin,
-                hod_cos,
-                dow_sin,
-                dow_cos,
-                (high_k - low_k) / 10.0,
+                (low_k - 295.0) / 5.0,
+                (high_k - 295.0) / 5.0,
+                float(self.n_ahu) / 10.0,
+                float(self.n_zones) / 100.0,
             ],
             dtype=np.float32,
         )
+        global_feat = np.concatenate([header, harmonics], axis=0).astype(np.float32)
 
         return {
-            "global_feat": np.nan_to_num(global_feat, nan=0.0, posinf=2.0, neginf=-2.0),
-            "ahu_feats": np.nan_to_num(ahu_feats, nan=0.0, posinf=2.0, neginf=-2.0),
-            "zone_feats": np.nan_to_num(zone_feats, nan=0.0, posinf=2.0, neginf=-2.0),
+            "global_feat": np.nan_to_num(global_feat, nan=0.0, posinf=3.0, neginf=-3.0),
+            "ahu_feats": np.nan_to_num(ahu_feats, nan=0.0, posinf=3.0, neginf=-3.0),
+            "zone_feats": np.nan_to_num(zone_feats, nan=0.0, posinf=3.0, neginf=-3.0),
             "zone_to_ahu": self.zone_to_ahu,
+            "zone_edge_index": self.zone_edge_index,
         }

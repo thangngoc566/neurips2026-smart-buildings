@@ -1,4 +1,7 @@
+"""File nộp bài chuẩn Kaggle v4: Spatio-Temporal Hybrid GNN-GRU + 100% Sensors & Spatial Graph."""
+
 from collections import deque
+import math
 import os
 import re
 import shutil
@@ -8,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy import ndimage
 import torch
 import torch.nn as nn
 
@@ -39,12 +43,14 @@ def _setup_paths() -> Path:
 
 def _find_checkpoint() -> Path | None:
     if Path("/kaggle/input").exists():
-        matches = sorted(Path("/kaggle/input").rglob("residual_gnn.pt"))
+        matches = sorted(
+            p
+            for p in Path("/kaggle/input").rglob("residual_gnn.pt")
+            if "latest" not in p.name
+        )
         if matches:
             return matches[0]
-    local_candidates = [
-        Path.cwd() / "checkpoints" / "residual_gnn.pt",
-    ]
+    local_candidates = [Path.cwd() / "checkpoints" / "residual_gnn.pt"]
     if "__file__" in globals():
         local_candidates.insert(
             0, Path(__file__).resolve().parent / "checkpoints" / "residual_gnn.pt"
@@ -63,11 +69,14 @@ from kaggle_evaluation.smart_buildings_inference_server import (  # noqa: E402
     SmartBuildingsInferenceServer,
 )
 from smart_buildings.baselines.pid_plus import PIDWaterResetPolicy  # noqa: E402
+from smart_buildings.smart_control.simulator import building_utils  # noqa: E402
 
 
-GLOBAL_DIM = 12
-AHU_DIM = 10
-ZONE_DIM = 10
+GLOBAL_DIM = 64
+AHU_DIM = 18
+ZONE_DIM = 16
+PRIOR_LOGIT_STRENGTH = 2.8
+MAX_LOGIT_SHIFT = 6.0
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -79,11 +88,15 @@ def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
     )
 
 
+def apply_full_range_residual(base: torch.Tensor, raw_delta: torch.Tensor) -> torch.Tensor:
+    u = torch.tanh(raw_delta)
+    return base + torch.where(u >= 0.0, u * (1.0 - base), u * (1.0 + base))
+
+
 class ResidualHeteroGNN(nn.Module):
-    def __init__(self, hidden_dim: int = 64, residual_scale: float = 0.30):
+    def __init__(self, hidden_dim: int = 96):
         super().__init__()
         self.hidden_dim = hidden_dim
-        self.residual_scale = residual_scale
 
         self.global_enc = nn.Sequential(
             nn.Linear(GLOBAL_DIM, hidden_dim), nn.LayerNorm(hidden_dim), nn.SiLU()
@@ -95,25 +108,50 @@ class ResidualHeteroGNN(nn.Module):
             nn.Linear(ZONE_DIM, hidden_dim), nn.LayerNorm(hidden_dim), nn.SiLU()
         )
 
+        self.z2z_msg = _mlp(hidden_dim * 2, hidden_dim, hidden_dim)
+        self.z2z_norm = nn.LayerNorm(hidden_dim)
+
         self.zone_to_ahu_msg = _mlp(hidden_dim, hidden_dim, hidden_dim)
-        self.ahu_upd = _mlp(hidden_dim * 4, hidden_dim, hidden_dim)
-        self.global_upd = _mlp(hidden_dim * 3, hidden_dim, hidden_dim)
+        self.ahu_spatial_upd = _mlp(hidden_dim * 4, hidden_dim, hidden_dim)
+        self.global_spatial_upd = _mlp(hidden_dim * 3, hidden_dim, hidden_dim)
+
+        self.global_gru = nn.GRUCell(hidden_dim, hidden_dim)
+        self.ahu_gru = nn.GRUCell(hidden_dim, hidden_dim)
+        self.global_post_norm = nn.LayerNorm(hidden_dim)
+        self.ahu_post_norm = nn.LayerNorm(hidden_dim)
+
         self.zone_upd = _mlp(hidden_dim * 3, hidden_dim, hidden_dim)
 
-        self.ahu_head = _mlp(hidden_dim, hidden_dim, 3)
-        self.water_head = _mlp(hidden_dim, hidden_dim, 2)
-        self.zone_head = _mlp(hidden_dim, hidden_dim, 2)
+        self.ahu_cont_head = _mlp(hidden_dim, hidden_dim, 3)
+        self.water_cont_head = _mlp(hidden_dim, hidden_dim, 2)
+        self.zone_cont_head = _mlp(hidden_dim, hidden_dim, 2)
+        self.ahu_disc_head = _mlp(hidden_dim, hidden_dim, 1)
+        self.water_disc_head = _mlp(hidden_dim, hidden_dim, 1)
 
-        for head in (self.ahu_head, self.water_head, self.zone_head):
+        for head in (
+            self.ahu_cont_head,
+            self.water_cont_head,
+            self.zone_cont_head,
+            self.ahu_disc_head,
+            self.water_disc_head,
+        ):
             last_linear = head[-1]
             assert isinstance(last_linear, nn.Linear)
             nn.init.zeros_(last_linear.weight)
             nn.init.zeros_(last_linear.bias)
 
-        self.ahu_log_std = nn.Parameter(torch.full((3,), -2.0))
-        self.water_log_std = nn.Parameter(torch.full((2,), -2.0))
-        self.zone_log_std = nn.Parameter(torch.full((2,), -2.0))
+        self.ahu_log_std = nn.Parameter(torch.full((3,), -2.5))
+        self.water_log_std = nn.Parameter(torch.full((2,), -2.5))
+        self.zone_log_std = nn.Parameter(torch.full((2,), -2.5))
         self.value_head = _mlp(hidden_dim * 3, hidden_dim, 1)
+
+    def init_hidden(
+        self, n_ahu: int, device: torch.device | str = "cpu"
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.zeros((1, self.hidden_dim), dtype=torch.float32, device=device),
+            torch.zeros((n_ahu, self.hidden_dim), dtype=torch.float32, device=device),
+        )
 
     def forward(
         self,
@@ -121,16 +159,41 @@ class ResidualHeteroGNN(nn.Module):
         ahu_feats: torch.Tensor,
         zone_feats: torch.Tensor,
         zone_to_ahu: torch.Tensor,
+        zone_edge_index: torch.Tensor,
+        base_ahu_cont: torch.Tensor,
+        base_water_cont: torch.Tensor,
+        base_zone_cont: torch.Tensor,
+        base_ahu_disc: torch.Tensor,
+        base_hws_disc: torch.Tensor,
+        h_global_prev: torch.Tensor | None = None,
+        h_ahu_prev: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         n_ahu = ahu_feats.size(0)
         n_zones = zone_feats.size(0)
+        dev = global_feat.device
 
-        h_g = self.global_enc(global_feat)
-        h_a = self.ahu_enc(ahu_feats)
+        if h_global_prev is None or h_ahu_prev is None:
+            h_global_prev, h_ahu_prev = self.init_hidden(n_ahu, device=dev)
+
+        h_g0 = self.global_enc(global_feat)
+        h_a0 = self.ahu_enc(ahu_feats)
         h_z = self.zone_enc(zone_feats)
 
+        if zone_edge_index.numel() > 0:
+            src, dst = zone_edge_index[0], zone_edge_index[1]
+            pair_msg = self.z2z_msg(torch.cat([h_z[src], h_z[dst]], dim=-1))
+            agg_z = torch.zeros_like(h_z)
+            agg_z.index_add_(0, dst, pair_msg)
+            deg = (
+                torch.bincount(dst, minlength=n_zones)
+                .clamp(min=1)
+                .unsqueeze(-1)
+                .to(h_z.dtype)
+            )
+            h_z = self.z2z_norm(h_z + agg_z / deg)
+
         z_msg = self.zone_to_ahu_msg(h_z)
-        sum_pool = torch.zeros(n_ahu, self.hidden_dim, device=h_z.device, dtype=h_z.dtype)
+        sum_pool = torch.zeros(n_ahu, self.hidden_dim, device=dev, dtype=h_z.dtype)
         sum_pool.index_add_(0, zone_to_ahu, z_msg)
         counts = (
             torch.bincount(zone_to_ahu, minlength=n_ahu)
@@ -140,27 +203,55 @@ class ResidualHeteroGNN(nn.Module):
         )
         mean_pool = sum_pool / counts
 
-        max_pool = torch.zeros(n_ahu, self.hidden_dim, device=h_z.device, dtype=h_z.dtype)
+        max_pool = torch.zeros(n_ahu, self.hidden_dim, device=dev, dtype=h_z.dtype)
         idx_expand = zone_to_ahu.unsqueeze(-1).expand_as(z_msg)
         max_pool.scatter_reduce_(
             0, idx_expand, torch.relu(z_msg), reduce="amax", include_self=True
         )
 
-        g_for_a = h_g.unsqueeze(0).expand(n_ahu, -1)
-        h_a = h_a + self.ahu_upd(torch.cat([h_a, mean_pool, max_pool, g_for_a], dim=-1))
+        g_for_a = h_g0.unsqueeze(0).expand(n_ahu, -1)
+        a_spatial = h_a0 + self.ahu_spatial_upd(
+            torch.cat([h_a0, mean_pool, max_pool, g_for_a], dim=-1)
+        )
 
-        a_mean = h_a.mean(dim=0)
-        a_max = torch.relu(h_a).max(dim=0).values
-        h_g = h_g + self.global_upd(torch.cat([h_g, a_mean, a_max], dim=-1))
+        a_mean = a_spatial.mean(dim=0)
+        a_max = torch.relu(a_spatial).max(dim=0).values
+        g_spatial = h_g0 + self.global_spatial_upd(
+            torch.cat([h_g0, a_mean, a_max], dim=-1)
+        )
+
+        h_g_next = self.global_gru(g_spatial.unsqueeze(0), h_global_prev)
+        h_a_next = self.ahu_gru(a_spatial, h_ahu_prev)
+
+        h_g = self.global_post_norm(g_spatial + h_g_next.squeeze(0))
+        h_a = self.ahu_post_norm(a_spatial + h_a_next)
 
         parent_a = h_a[zone_to_ahu]
         g_for_z = h_g.unsqueeze(0).expand(n_zones, -1)
         h_z = h_z + self.zone_upd(torch.cat([h_z, parent_a, g_for_z], dim=-1))
 
+        ahu_cont_mean = apply_full_range_residual(base_ahu_cont, self.ahu_cont_head(h_a))
+        water_cont_mean = apply_full_range_residual(base_water_cont, self.water_cont_head(h_g))
+        zone_cont_mean = apply_full_range_residual(base_zone_cont, self.zone_cont_head(h_z))
+
+        prior_ahu_logits = (2.0 * base_ahu_disc - 1.0) * PRIOR_LOGIT_STRENGTH
+        prior_hws_logit = (2.0 * base_hws_disc - 1.0) * PRIOR_LOGIT_STRENGTH
+
+        ahu_disc_logits = prior_ahu_logits + MAX_LOGIT_SHIFT * torch.tanh(
+            self.ahu_disc_head(h_a).squeeze(-1)
+        )
+        hws_disc_logit = prior_hws_logit + MAX_LOGIT_SHIFT * torch.tanh(
+            self.water_disc_head(h_g).squeeze(-1)
+        )
+
         return {
-            "delta_ahu": self.residual_scale * torch.tanh(self.ahu_head(h_a)),
-            "delta_water": self.residual_scale * torch.tanh(self.water_head(h_g)),
-            "delta_zone": self.residual_scale * torch.tanh(self.zone_head(h_z)),
+            "ahu_cont_mean": ahu_cont_mean,
+            "water_cont_mean": water_cont_mean,
+            "zone_cont_mean": zone_cont_mean,
+            "ahu_disc_logits": ahu_disc_logits,
+            "hws_disc_logit": hws_disc_logit,
+            "h_global_next": h_g_next,
+            "h_ahu_next": h_a_next,
         }
 
 
@@ -178,39 +269,70 @@ class BuildingGraphExtractor:
         self.cmode_now_idx = self.name_to_idx.get("comfort_mode_now", -1)
         self.cmode_soon_idx = self.name_to_idx.get("comfort_mode_soon", -1)
         self.occ_idx = self.name_to_idx.get("num_occupants", -1)
-        self.hod_sin_idx = self.name_to_idx.get("hod_sin_000", -1)
-        self.hod_cos_idx = self.name_to_idx.get("hod_cos_000", -1)
-        self.dow_sin_idx = self.name_to_idx.get("dow_sin_000", -1)
-        self.dow_cos_idx = self.name_to_idx.get("dow_cos_000", -1)
-        self.hws_temp_idx = self.name_to_idx.get("hws_supply_water_temperature_sensor", -1)
-        self.hws_run_idx = self.name_to_idx.get("hws_run_status", -1)
 
-        temp_indices = list(building_meta_data["temp_indices"])
+        self.hws_temp_sensor_idx = self.name_to_idx.get("hws_supply_water_temperature_sensor", -1)
+        self.hws_temp_sp_idx = self.name_to_idx.get("hws_supply_water_temperature_setpoint", -1)
+        self.hws_dp_sensor_idx = self.name_to_idx.get("hws_differential_pressure_sensor", -1)
+        self.hws_dp_sp_idx = self.name_to_idx.get("hws_differential_pressure_setpoint", -1)
+        self.hws_heat_req_idx = self.name_to_idx.get("hws_heating_request_count", -1)
+        self.hws_run_status_idx = self.name_to_idx.get("hws_run_status", -1)
+        self.hws_run_cmd_idx = self.name_to_idx.get("hws_supervisor_run_command", -1)
+
+        time_fields = (
+            [f"hod_cos_{i:03d}" for i in range(12)]
+            + [f"hod_sin_{i:03d}" for i in range(12)]
+            + [f"dow_cos_{i:03d}" for i in range(12)]
+            + [f"dow_sin_{i:03d}" for i in range(12)]
+        )
+        self.time_harmonic_idx = np.array(
+            [self.name_to_idx.get(fn, -1) for fn in time_fields], dtype=np.int32
+        )
+
+        self.n_discrete = int(building_meta_data["n_discrete_action"])
+        self.n_continuous = int(building_meta_data["n_continuous_action"])
+        self.water_discrete_idx = self.n_discrete - 1
+
+        raw_temp_idx = list(building_meta_data["temp_indices"])
+        self.pressure_indices = list(building_meta_data["pressure_indices"])
+        self.recirc_indices = list(building_meta_data["recirculation_indices"])
+        self.water_indices = list(building_meta_data["water_indices"])
         zone_action_map = building_meta_data["zone_action_indices"]
+
         ahu_assignments = building_meta_data["ahu_zone_assignments"]
         ahu_ids = sorted(
             ahu_assignments.keys(),
             key=lambda s: int(re.search(r"(\d+)", s).group(1)) if re.search(r"(\d+)", s) else 0,
         )
-        self.n_ahu = min(len(temp_indices), len(ahu_ids))
+        self.n_ahu = min(len(raw_temp_idx), len(ahu_ids))
         self.ahu_ids = ahu_ids[: self.n_ahu]
+        self.temp_indices = raw_temp_idx[: self.n_ahu]
 
-        self._ahu_sat_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_sp_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_recirc_obs_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_flow_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_run_obs_idx = np.full(self.n_ahu, -1, dtype=np.int32)
-        self._ahu_oat_idx = np.full(self.n_ahu, -1, dtype=np.int32)
+        ahu_suffixes = [
+            "supply_air_temperature_sensor",
+            "supply_air_temperature_setpoint",
+            "supply_air_static_pressure_sensor",
+            "supply_air_static_pressure_setpoint",
+            "supply_air_flowrate_sensor",
+            "supply_air_flowrate_setpoint",
+            "outside_air_flowrate_sensor",
+            "outside_air_temperature_sensor",
+            "recirculation_percentage_command",
+            "cooling_request_count",
+            "supply_fan_speed_percentage_command",
+            "discharge_fan_speed_percentage_command",
+            "supply_fan_run_command",
+            "exhaust_fan_run_command",
+            "supervisor_run_command",
+        ]
+        self._ahu_field_idx = np.full((self.n_ahu, len(ahu_suffixes)), -1, dtype=np.int32)
 
-        zt, zdo, zro, zda, zra, z2a = [], [], [], [], [], []
+        zone_room_names: list[str] = []
+        zt, zhs, zcs, zdo, zro, zfs, zda, zra, z2a = [], [], [], [], [], [], [], [], []
+
         for k, ahu_id in enumerate(self.ahu_ids):
             p = f"ahs_{ahu_id}_"
-            self._ahu_sat_idx[k] = self.name_to_idx.get(p + "supply_air_temperature_sensor", -1)
-            self._ahu_sp_idx[k] = self.name_to_idx.get(p + "supply_air_static_pressure_sensor", -1)
-            self._ahu_recirc_obs_idx[k] = self.name_to_idx.get(p + "recirculation_percentage_command", -1)
-            self._ahu_flow_idx[k] = self.name_to_idx.get(p + "supply_air_flowrate_sensor", -1)
-            self._ahu_run_obs_idx[k] = self.name_to_idx.get(p + "supervisor_run_command", -1)
-            self._ahu_oat_idx[k] = self.name_to_idx.get(p + "outside_air_temperature_sensor", -1)
+            for f_i, suf in enumerate(ahu_suffixes):
+                self._ahu_field_idx[k, f_i] = self.name_to_idx.get(p + suf, -1)
 
             for room in ahu_assignments[ahu_id]:
                 vav_id = room.replace("room_", "VAV_")
@@ -218,28 +340,206 @@ class BuildingGraphExtractor:
                 if t_field not in self.name_to_idx:
                     continue
                 act_dict = zone_action_map.get(vav_id, {})
+                zone_room_names.append(room)
                 zt.append(self.name_to_idx[t_field])
+                zhs.append(self.name_to_idx.get(f"{vav_id}_zone_air_heating_temperature_setpoint_sensor", -1))
+                zcs.append(self.name_to_idx.get(f"{vav_id}_zone_air_cooling_temperature_setpoint_sensor", -1))
                 zdo.append(self.name_to_idx.get(f"{vav_id}_supply_air_damper_percentage_command", -1))
                 zro.append(self.name_to_idx.get(f"{vav_id}_reheat_valve_percentage_command", -1))
+                zfs.append(self.name_to_idx.get(f"{vav_id}_supply_air_flowrate_setpoint", -1))
                 zda.append(act_dict.get("supply_air_damper_percentage_command", -1))
                 zra.append(act_dict.get("reheat_valve_percentage_command", -1))
                 z2a.append(k)
 
         self.n_zones = len(zt)
         self.zone_temp_obs_idx = np.array(zt, dtype=np.int32)
+        self.zone_heat_sp_idx = np.array(zhs, dtype=np.int32)
+        self.zone_cool_sp_idx = np.array(zcs, dtype=np.int32)
         self.zone_damper_obs_idx = np.array(zdo, dtype=np.int32)
         self.zone_reheat_obs_idx = np.array(zro, dtype=np.int32)
+        self.zone_flow_sp_idx = np.array(zfs, dtype=np.int32)
         self.zone_damper_act_idx = np.array(zda, dtype=np.int32)
         self.zone_reheat_act_idx = np.array(zra, dtype=np.int32)
         self.zone_to_ahu = np.array(z2a, dtype=np.int64)
         self.ahu_zone_counts = np.maximum(
             1.0, np.bincount(self.zone_to_ahu, minlength=self.n_ahu).astype(np.float32)
         )
+
+        (
+            self.zone_area_norm,
+            self.zone_ext_ratio,
+            self.zone_pos_norm,
+            self.zone_edge_index,
+        ) = self._build_spatial_topology(
+            building_meta_data.get("floor_plan"),
+            building_meta_data.get("zone_map"),
+            zone_room_names,
+        )
         self._prev_zone_temps: np.ndarray | None = None
         self._oat_history: deque[float] = deque(maxlen=13)
 
+    @staticmethod
+    def _build_spatial_topology(
+        floor_plan: np.ndarray | None,
+        zone_map: np.ndarray | None,
+        zone_room_names: list[str],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        n_zones = len(zone_room_names)
+        area_norm = np.ones(n_zones, dtype=np.float32) * 0.5
+        ext_ratio = np.zeros(n_zones, dtype=np.float32)
+        pos_norm = np.linspace(0.0, 1.0, max(1, n_zones), dtype=np.float32)[:n_zones]
+        empty_edges = np.zeros((2, 0), dtype=np.int64)
+
+        if floor_plan is None or n_zones == 0:
+            return area_norm, ext_ratio, pos_norm, empty_edges
+
+        try:
+            fp_arr = np.asarray(floor_plan)
+            zm_arr = np.asarray(zone_map) if zone_map is not None else fp_arr
+            room_dict, ext_walls, _, ext_space, _ = (
+                building_utils.construct_building_data_types(fp_arr, zm_arr)
+            )
+        except Exception:
+            return area_norm, ext_ratio, pos_norm, empty_edges
+
+        h_grid, w_grid = ext_walls.shape
+        zone_grid = np.full((h_grid, w_grid), -1, dtype=np.int32)
+        ext_wall_dilated = ndimage.binary_dilation(ext_walls != 0, iterations=2)
+        ext_space_mask = ext_space != 0
+
+        for z_idx, r_name in enumerate(zone_room_names):
+            coords = room_dict.get(r_name)
+            if not coords:
+                continue
+            rc = np.asarray(coords, dtype=np.int32)
+            rows, cols = rc[:, 0], rc[:, 1]
+            zone_grid[rows, cols] = z_idx
+            area_norm[z_idx] = min(3.0, float(len(coords)) * 0.04 / 50.0)
+            ext_touch = float(ext_wall_dilated[rows, cols].sum())
+            perim_ref = max(1.0, 4.0 * math.sqrt(float(len(coords))))
+            ext_ratio[z_idx] = min(2.0, ext_touch / perim_ref)
+            pos_norm[z_idx] = float(rows.mean()) / max(1.0, float(h_grid))
+
+        edge_set: set[tuple[int, int]] = set()
+        for shift in (1, 2, 3, 4):
+            if shift < w_grid:
+                u = zone_grid[:, :-shift]
+                v = zone_grid[:, shift:]
+                mid = ~ext_space_mask[:, shift // 2 : w_grid - (shift - shift // 2)]
+                mask = (u >= 0) & (v >= 0) & (u != v) & mid
+                if np.any(mask):
+                    for a, b in np.unique(np.stack([u[mask], v[mask]], axis=-1), axis=0):
+                        edge_set.add((int(a), int(b)))
+                        edge_set.add((int(b), int(a)))
+            if shift < h_grid:
+                u = zone_grid[:-shift, :]
+                v = zone_grid[shift:, :]
+                mid = ~ext_space_mask[shift // 2 : h_grid - (shift - shift // 2), :]
+                mask = (u >= 0) & (v >= 0) & (u != v) & mid
+                if np.any(mask):
+                    for a, b in np.unique(np.stack([u[mask], v[mask]], axis=-1), axis=0):
+                        edge_set.add((int(a), int(b)))
+                        edge_set.add((int(b), int(a)))
+
+        if not edge_set:
+            return area_norm, ext_ratio, pos_norm, empty_edges
+        return area_norm, ext_ratio, pos_norm, np.array(sorted(edge_set), dtype=np.int64).T
+
     def _safe_read(self, obs: np.ndarray, idx: int, default: float = 0.0) -> float:
         return float(obs[idx]) if idx >= 0 else default
+
+    def _safe_vec(self, obs: np.ndarray, idx_arr: np.ndarray, default: float = 0.0) -> np.ndarray:
+        return np.where(idx_arr >= 0, obs[np.maximum(0, idx_arr)], default).astype(np.float32)
+
+    def decompose_base_action(self, base_act: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        cont = base_act["continuous_action"]
+        disc = base_act["discrete_action"]
+
+        base_ahu_cont = np.zeros((self.n_ahu, 3), dtype=np.float32)
+        for k in range(self.n_ahu):
+            base_ahu_cont[k, 0] = cont[self.temp_indices[k]]
+            base_ahu_cont[k, 1] = cont[self.pressure_indices[k]] if k < len(self.pressure_indices) else -1.0
+            base_ahu_cont[k, 2] = cont[self.recirc_indices[k]] if k < len(self.recirc_indices) else 1.0
+
+        base_water_cont = np.array(
+            [
+                cont[self.water_indices[0]] if self.water_indices else -1.0,
+                cont[self.pressure_indices[-1]] if len(self.pressure_indices) > self.n_ahu else -1.0,
+            ],
+            dtype=np.float32,
+        )
+
+        base_zone_cont = np.full((self.n_zones, 2), -1.0, dtype=np.float32)
+        valid_d = self.zone_damper_act_idx >= 0
+        base_zone_cont[valid_d, 0] = cont[self.zone_damper_act_idx[valid_d]]
+        valid_r = self.zone_reheat_act_idx >= 0
+        base_zone_cont[valid_r, 1] = cont[self.zone_reheat_act_idx[valid_r]]
+
+        base_ahu_disc = disc[: self.n_ahu].astype(np.float32)
+        base_hws_disc = np.float32(
+            disc[self.water_discrete_idx] if 0 <= self.water_discrete_idx < self.n_discrete else 0.0
+        )
+
+        return {
+            "base_ahu_cont": base_ahu_cont,
+            "base_water_cont": base_water_cont,
+            "base_zone_cont": base_zone_cont,
+            "base_ahu_disc": base_ahu_disc,
+            "base_hws_disc": base_hws_disc,
+        }
+
+    def compose_env_action(
+        self,
+        base_act: dict[str, np.ndarray],
+        ahu_cont: np.ndarray,
+        water_cont: np.ndarray,
+        zone_cont: np.ndarray,
+        ahu_disc: np.ndarray,
+        hws_disc: int,
+    ) -> dict[str, np.ndarray]:
+        cont = base_act["continuous_action"].copy()
+        disc = base_act["discrete_action"].copy()
+
+        for k in range(self.n_ahu):
+            disc[k] = int(ahu_disc[k])
+            if disc[k] == 0:
+                cont[self.temp_indices[k]] = -1.0
+                if k < len(self.pressure_indices):
+                    cont[self.pressure_indices[k]] = -1.0
+                if k < len(self.recirc_indices):
+                    cont[self.recirc_indices[k]] = 1.0
+            else:
+                cont[self.temp_indices[k]] = ahu_cont[k, 0]
+                if k < len(self.pressure_indices):
+                    cont[self.pressure_indices[k]] = ahu_cont[k, 1]
+                if k < len(self.recirc_indices):
+                    cont[self.recirc_indices[k]] = ahu_cont[k, 2]
+
+        hws_on = bool(hws_disc == 1)
+        if 0 <= self.water_discrete_idx < self.n_discrete:
+            disc[self.water_discrete_idx] = 1 if hws_on else 0
+
+        if hws_on:
+            if self.water_indices:
+                cont[self.water_indices[0]] = water_cont[0]
+            if len(self.pressure_indices) > self.n_ahu:
+                cont[self.pressure_indices[-1]] = water_cont[1]
+        else:
+            if self.water_indices:
+                cont[self.water_indices[0]] = -1.0
+            if len(self.pressure_indices) > self.n_ahu:
+                cont[self.pressure_indices[-1]] = -1.0
+
+        valid_d = self.zone_damper_act_idx >= 0
+        cont[self.zone_damper_act_idx[valid_d]] = zone_cont[valid_d, 0]
+
+        valid_r = self.zone_reheat_act_idx >= 0
+        cont[self.zone_reheat_act_idx[valid_r]] = zone_cont[valid_r, 1] if hws_on else -1.0
+
+        return {
+            "continuous_action": np.clip(cont, -1.0, 1.0).astype(np.float32),
+            "discrete_action": np.clip(disc, 0, 1).astype(np.int32),
+        }
 
     def extract(self, obs: np.ndarray) -> dict[str, np.ndarray]:
         cmode_now = self._safe_read(obs, self.cmode_now_idx, 0.0)
@@ -247,7 +547,8 @@ class BuildingGraphExtractor:
         low_k, high_k = (
             self.comfort_window if (cmode_now > 0.5 or cmode_soon > 0.5) else self.eco_window
         )
-        oat_idx0 = int(self._ahu_oat_idx[0]) if self.n_ahu > 0 else -1
+
+        oat_idx0 = int(self._ahu_field_idx[0, 7]) if self.n_ahu > 0 else -1
         oat_k = self._safe_read(obs, oat_idx0, 293.0)
         self._oat_history.append(oat_k)
         oat_delta_1h = oat_k - self._oat_history[0]
@@ -260,9 +561,6 @@ class BuildingGraphExtractor:
         hot_excess = np.maximum(0.0, z_temps_k - high_k)
         band_center = 0.5 * (low_k + high_k)
 
-        z_damper = np.where(self.zone_damper_obs_idx >= 0, obs[np.maximum(0, self.zone_damper_obs_idx)], -0.8)
-        z_reheat = np.where(self.zone_reheat_obs_idx >= 0, obs[np.maximum(0, self.zone_reheat_obs_idx)], -1.0)
-
         zone_feats = np.stack(
             [
                 (z_temps_k - 295.0) / 5.0,
@@ -270,13 +568,23 @@ class BuildingGraphExtractor:
                 cold_shortfall / 5.0,
                 hot_excess / 5.0,
                 z_dt * 2.0,
-                z_damper,
-                z_reheat,
+                (self._safe_vec(obs, self.zone_heat_sp_idx, low_k) - 292.0) / 5.0,
+                (self._safe_vec(obs, self.zone_cool_sp_idx, high_k) - 297.0) / 5.0,
+                self._safe_vec(obs, self.zone_damper_obs_idx, -0.8),
+                self._safe_vec(obs, self.zone_reheat_obs_idx, -1.0),
+                self._safe_vec(obs, self.zone_flow_sp_idx, 2.0) / 2.5,
+                self.zone_area_norm,
+                self.zone_ext_ratio,
+                self.zone_pos_norm,
                 np.full(self.n_zones, (oat_k - 295.0) / 15.0, dtype=np.float32),
                 np.full(self.n_zones, cmode_now, dtype=np.float32),
                 np.full(self.n_zones, cmode_soon, dtype=np.float32),
             ],
             axis=-1,
+        ).astype(np.float32)
+
+        ahu_raw = np.where(
+            self._ahu_field_idx >= 0, obs[np.maximum(0, self._ahu_field_idx)], 0.0
         ).astype(np.float32)
 
         ahu_mean_t = np.zeros(self.n_ahu, dtype=np.float32)
@@ -289,44 +597,59 @@ class BuildingGraphExtractor:
 
         ahu_feats = np.stack(
             [
-                np.where(self._ahu_sat_idx >= 0, (obs[np.maximum(0, self._ahu_sat_idx)] - 295.0) / 10.0, 0.0),
-                np.where(self._ahu_sp_idx >= 0, obs[np.maximum(0, self._ahu_sp_idx)] / 2000.0, 0.0),
-                np.where(self._ahu_recirc_obs_idx >= 0, obs[np.maximum(0, self._ahu_recirc_obs_idx)], 0.5),
-                np.where(self._ahu_flow_idx >= 0, obs[np.maximum(0, self._ahu_flow_idx)] / 20.0, 0.0),
-                np.where(self._ahu_run_obs_idx >= 0, obs[np.maximum(0, self._ahu_run_obs_idx)], 0.0),
-                np.full(self.n_ahu, (oat_k - 295.0) / 15.0, dtype=np.float32),
+                (ahu_raw[:, 0] - 295.0) / 10.0,
+                (ahu_raw[:, 1] - 295.0) / 10.0,
+                ahu_raw[:, 2] / 2000.0,
+                ahu_raw[:, 3] / 2000.0,
+                ahu_raw[:, 4] / 20.0,
+                ahu_raw[:, 5] / 20.0,
+                ahu_raw[:, 6] / 15.0,
+                (ahu_raw[:, 7] - 295.0) / 15.0,
+                ahu_raw[:, 8],
+                ahu_raw[:, 9] / 20.0,
+                ahu_raw[:, 10],
+                ahu_raw[:, 11],
+                ahu_raw[:, 12],
+                ahu_raw[:, 13],
+                ahu_raw[:, 14],
                 ahu_mean_t,
                 ahu_max_cold,
                 ahu_max_hot,
-                self.ahu_zone_counts / 15.0,
             ],
             axis=-1,
         ).astype(np.float32)
 
-        occ = float(np.clip(self._safe_read(obs, self.occ_idx, 0.0), -1.0, 150.0)) / 100.0
-        global_feat = np.array(
+        occ = float(np.clip(self._safe_read(obs, self.occ_idx, 0.0), -1.0, 200.0)) / 100.0
+        harmonics = self._safe_vec(obs, self.time_harmonic_idx, 0.0)
+        header = np.array(
             [
+                (self._safe_read(obs, self.hws_temp_sensor_idx, 310.0) - 330.0) / 20.0,
+                (self._safe_read(obs, self.hws_temp_sp_idx, 310.0) - 330.0) / 20.0,
+                self._safe_read(obs, self.hws_dp_sensor_idx, 0.0) / 20.0,
+                self._safe_read(obs, self.hws_dp_sp_idx, 0.0) / 20.0,
+                self._safe_read(obs, self.hws_heat_req_idx, 0.0) / 50.0,
+                self._safe_read(obs, self.hws_run_status_idx, 0.0),
+                self._safe_read(obs, self.hws_run_cmd_idx, 0.0),
                 (oat_k - 295.0) / 15.0,
                 oat_delta_1h / 5.0,
-                (self._safe_read(obs, self.hws_temp_idx, 310.0) - 330.0) / 20.0,
-                self._safe_read(obs, self.hws_run_idx, 0.0),
                 cmode_now,
                 cmode_soon,
                 occ,
-                self._safe_read(obs, self.hod_sin_idx, 0.0),
-                self._safe_read(obs, self.hod_cos_idx, 1.0),
-                self._safe_read(obs, self.dow_sin_idx, 0.0),
-                self._safe_read(obs, self.dow_cos_idx, 1.0),
-                (high_k - low_k) / 10.0,
+                (low_k - 295.0) / 5.0,
+                (high_k - 295.0) / 5.0,
+                float(self.n_ahu) / 10.0,
+                float(self.n_zones) / 100.0,
             ],
             dtype=np.float32,
         )
+        global_feat = np.concatenate([header, harmonics], axis=0).astype(np.float32)
 
         return {
-            "global_feat": np.nan_to_num(global_feat, nan=0.0, posinf=2.0, neginf=-2.0),
-            "ahu_feats": np.nan_to_num(ahu_feats, nan=0.0, posinf=2.0, neginf=-2.0),
-            "zone_feats": np.nan_to_num(zone_feats, nan=0.0, posinf=2.0, neginf=-2.0),
+            "global_feat": np.nan_to_num(global_feat, nan=0.0, posinf=3.0, neginf=-3.0),
+            "ahu_feats": np.nan_to_num(ahu_feats, nan=0.0, posinf=3.0, neginf=-3.0),
+            "zone_feats": np.nan_to_num(zone_feats, nan=0.0, posinf=3.0, neginf=-3.0),
             "zone_to_ahu": self.zone_to_ahu,
+            "zone_edge_index": self.zone_edge_index,
         }
 
 
@@ -469,76 +792,81 @@ class TeamV1Core(PIDWaterResetPolicy):
 
 
 class SubmissionPolicy(Policy):
-    """Kết hợp TeamV1 làm mát + ResidualHeteroGNN tối ưu sưởi & phân phối nhiệt."""
+    """Phiên bản nộp bài v4: Spatio-Temporal GNN + GRU 30 ngày + Hybrid Action 100%."""
 
     def __init__(self, building_meta_data: dict[str, Any], action_spec: Any):
         super().__init__(building_meta_data, action_spec)
         self.base_policy = TeamV1Core(building_meta_data, action_spec)
         self.extractor = BuildingGraphExtractor(building_meta_data)
-        self.model = ResidualHeteroGNN(hidden_dim=64, residual_scale=0.30)
+        self.model = ResidualHeteroGNN(hidden_dim=96)
         self.model.eval()
         self.has_weights = False
+        self.unlock_discrete = True
 
         if CHECKPOINT_PATH is not None and CHECKPOINT_PATH.exists():
-            state = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
-            sd = state["model_state_dict"] if "model_state_dict" in state else state
-            self.model.load_state_dict(sd)
-            self.has_weights = True
+            try:
+                state = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
+                if isinstance(state, dict) and "model_state_dict" in state:
+                    self.model.load_state_dict(state["model_state_dict"])
+                    self.unlock_discrete = bool(state.get("unlock_discrete", True))
+                else:
+                    self.model.load_state_dict(state)
+                self.has_weights = True
+            except RuntimeError:
+                print(f"[SubmissionPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({CHECKPOINT_PATH.name}), fallback về TeamV1.")
+                self.has_weights = False
 
-        self.temp_indices = list(building_meta_data["temp_indices"])[: self.extractor.n_ahu]
-        self.pressure_indices = list(building_meta_data["pressure_indices"])
-        self.recirc_indices = list(building_meta_data["recirculation_indices"])
-        self.water_indices = list(building_meta_data["water_indices"])
-        self.n_discrete = int(building_meta_data["n_discrete_action"])
-        self.water_discrete_idx = self.n_discrete - 1
+        # Bộ nhớ GRU tự động khởi tạo mới ở đầu mỗi kịch bản 30 ngày và giữ suốt 8,640 bước
+        self.h_global, self.h_ahu = self.model.init_hidden(
+            self.extractor.n_ahu, device="cpu"
+        )
 
     def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
         base_act = self.base_policy.get_action(obs)
-        cont = base_act["continuous_action"].copy()
-        disc = base_act["discrete_action"]
-        graph = self.extractor.extract(obs)
-
-        hws_on = (
-            0 <= self.water_discrete_idx < self.n_discrete
-            and disc[self.water_discrete_idx] == 1
-        )
-        if not self.has_weights or not hws_on:
+        if not self.has_weights:
+            self.extractor.extract(obs)
             return base_act
+
+        base_parts = self.extractor.decompose_base_action(base_act)
+        graph = self.extractor.extract(obs)
 
         with torch.no_grad():
             out = self.model(
-                torch.from_numpy(graph["global_feat"]),
-                torch.from_numpy(graph["ahu_feats"]),
-                torch.from_numpy(graph["zone_feats"]),
-                torch.from_numpy(graph["zone_to_ahu"]),
+                global_feat=torch.from_numpy(graph["global_feat"]),
+                ahu_feats=torch.from_numpy(graph["ahu_feats"]),
+                zone_feats=torch.from_numpy(graph["zone_feats"]),
+                zone_to_ahu=torch.from_numpy(graph["zone_to_ahu"]),
+                zone_edge_index=torch.from_numpy(graph["zone_edge_index"]),
+                base_ahu_cont=torch.from_numpy(base_parts["base_ahu_cont"]),
+                base_water_cont=torch.from_numpy(base_parts["base_water_cont"]),
+                base_zone_cont=torch.from_numpy(base_parts["base_zone_cont"]),
+                base_ahu_disc=torch.from_numpy(base_parts["base_ahu_disc"]),
+                base_hws_disc=torch.tensor(base_parts["base_hws_disc"], dtype=torch.float32),
+                h_global_prev=self.h_global,
+                h_ahu_prev=self.h_ahu,
             )
-            d_ahu = out["delta_ahu"].numpy()
-            d_water = out["delta_water"].numpy()
-            d_zone = out["delta_zone"].numpy()
+            self.h_global = out["h_global_next"]
+            self.h_ahu = out["h_ahu_next"]
 
-        for k in range(self.extractor.n_ahu):
-            if disc[k] == 0:
-                continue
-            cont[self.temp_indices[k]] += d_ahu[k, 0]
-            if k < len(self.pressure_indices):
-                cont[self.pressure_indices[k]] += d_ahu[k, 1]
-            if k < len(self.recirc_indices):
-                cont[self.recirc_indices[k]] += d_ahu[k, 2]
+            ahu_cont = out["ahu_cont_mean"].clamp(-1.0, 1.0).numpy()
+            water_cont = out["water_cont_mean"].clamp(-1.0, 1.0).numpy()
+            zone_cont = out["zone_cont_mean"].clamp(-1.0, 1.0).numpy()
 
-        if self.water_indices:
-            cont[self.water_indices[0]] += d_water[0]
-        if len(self.pressure_indices) > self.extractor.n_ahu:
-            cont[self.pressure_indices[-1]] += d_water[1]
+            if self.unlock_discrete:
+                ahu_disc = (out["ahu_disc_logits"] > 0.0).to(torch.int32).numpy()
+                hws_disc = int((out["hws_disc_logit"] > 0.0).item())
+            else:
+                ahu_disc = base_parts["base_ahu_disc"].astype(np.int32)
+                hws_disc = int(base_parts["base_hws_disc"])
 
-        valid_d = self.extractor.zone_damper_act_idx >= 0
-        cont[self.extractor.zone_damper_act_idx[valid_d]] += d_zone[valid_d, 0]
-        valid_r = self.extractor.zone_reheat_act_idx >= 0
-        cont[self.extractor.zone_reheat_act_idx[valid_r]] += d_zone[valid_r, 1]
-
-        return {
-            "continuous_action": np.clip(cont, -1.0, 1.0).astype(np.float32),
-            "discrete_action": disc.astype(np.int32),
-        }
+        return self.extractor.compose_env_action(
+            base_act=base_act,
+            ahu_cont=ahu_cont,
+            water_cont=water_cont,
+            zone_cont=zone_cont,
+            ahu_disc=ahu_disc,
+            hws_disc=hws_disc,
+        )
 
 
 def _prepare_smoke_mount(src_root: Path) -> Path:
@@ -571,7 +899,7 @@ if __name__ == "__main__":
         os.environ["HEARTH_HOST_SMART_BUILDINGS_MAX_STEPS"] = "12"
         smoke_dir = _prepare_smoke_mount(DATA_ROOT)
         server.run(competition_data_folder=str(smoke_dir))
-        print("Kaggle Commit Smoke Test OK -> Bấm Submit được ngay!")
+        print("Kaggle v4 Commit Smoke Test OK -> Sẵn sàng bấm Submit!")
     else:
         from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
 
@@ -583,4 +911,9 @@ if __name__ == "__main__":
         obs, _ = env.reset()
         for _ in range(5):
             obs, _, _, _, _ = env.step(pol.get_action(obs))
-        print("Local GNN SubmissionPolicy check OK! has_weights =", pol.has_weights)
+        print(
+            "Local v4 SubmissionPolicy check OK! has_weights =",
+            pol.has_weights,
+            "| unlock_discrete =",
+            pol.unlock_discrete,
+        )

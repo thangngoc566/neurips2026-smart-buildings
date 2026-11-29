@@ -1,3 +1,5 @@
+"""Policy AI Hybrid Không-Thời gian (TeamGNNPolicy v4: TeamV1 + Spatio-Temporal GNN-GRU)."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,7 +19,7 @@ DEFAULT_CHECKPOINT = (
 
 
 class TeamGNNPolicy:
-    """Bộ điều khiển AI phần dư trên đồ thị đa tòa nhà."""
+    """Bộ điều khiển AI Hybrid toàn diện (Cạnh vách ngăn + GRU 30 ngày + Bật/Tắt & Liên tục)."""
 
     name = "team_gnn"
 
@@ -29,74 +31,72 @@ class TeamGNNPolicy:
     ):
         self.base_policy = TeamV1Policy(building_meta_data, action_spec)
         self.extractor = BuildingGraphExtractor(building_meta_data)
-        self.model = ResidualHeteroGNN(hidden_dim=64, residual_scale=0.30)
+        self.model = ResidualHeteroGNN(hidden_dim=96)
         self.model.eval()
+        self.unlock_discrete = True
 
         ckpt = Path(checkpoint_path) if checkpoint_path else DEFAULT_CHECKPOINT
         if ckpt.exists():
-            state = torch.load(ckpt, map_location="cpu", weights_only=True)
-            state_dict = state["model_state_dict"] if "model_state_dict" in state else state
-            self.model.load_state_dict(state_dict)
+            try:
+                state = torch.load(ckpt, map_location="cpu", weights_only=True)
+                if isinstance(state, dict) and "model_state_dict" in state:
+                    self.model.load_state_dict(state["model_state_dict"])
+                    self.unlock_discrete = bool(state.get("unlock_discrete", True))
+                else:
+                    self.model.load_state_dict(state)
+            except RuntimeError:
+                print(f"[TeamGNNPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({ckpt.name}), dùng khởi tạo v4.")
 
-        # Lưu chỉ mục ánh xạ hành động để cộng phần dư O(1)
-        self.temp_indices = list(building_meta_data["temp_indices"])[: self.extractor.n_ahu]
-        self.pressure_indices = list(building_meta_data["pressure_indices"])
-        self.recirc_indices = list(building_meta_data["recirculation_indices"])
-        self.water_indices = list(building_meta_data["water_indices"])
-        self.n_discrete = int(building_meta_data["n_discrete_action"])
-        self.water_discrete_idx = self.n_discrete - 1
+        self.h_global, self.h_ahu = self.model.init_hidden(
+            self.extractor.n_ahu, device="cpu"
+        )
+
+    def reset(self) -> None:
+        self.base_policy.reset()
+        self.extractor.reset_state()
+        self.h_global, self.h_ahu = self.model.init_hidden(
+            self.extractor.n_ahu, device="cpu"
+        )
 
     def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
-        # 1. Hành động nền an toàn từ bộ điều khiển vật lý TeamV1Policy
         base_act = self.base_policy.get_action(obs)
-        cont = base_act["continuous_action"].copy()
-        disc = base_act["discrete_action"]
-
-        # 2. Trích xuất đồ thị tòa nhà & suy luận mạng Neural phần dư
+        base_parts = self.extractor.decompose_base_action(base_act)
         graph = self.extractor.extract(obs)
+
         with torch.no_grad():
             out = self.model(
-                torch.from_numpy(graph["global_feat"]),
-                torch.from_numpy(graph["ahu_feats"]),
-                torch.from_numpy(graph["zone_feats"]),
-                torch.from_numpy(graph["zone_to_ahu"]),
+                global_feat=torch.from_numpy(graph["global_feat"]),
+                ahu_feats=torch.from_numpy(graph["ahu_feats"]),
+                zone_feats=torch.from_numpy(graph["zone_feats"]),
+                zone_to_ahu=torch.from_numpy(graph["zone_to_ahu"]),
+                zone_edge_index=torch.from_numpy(graph["zone_edge_index"]),
+                base_ahu_cont=torch.from_numpy(base_parts["base_ahu_cont"]),
+                base_water_cont=torch.from_numpy(base_parts["base_water_cont"]),
+                base_zone_cont=torch.from_numpy(base_parts["base_zone_cont"]),
+                base_ahu_disc=torch.from_numpy(base_parts["base_ahu_disc"]),
+                base_hws_disc=torch.tensor(base_parts["base_hws_disc"], dtype=torch.float32),
+                h_global_prev=self.h_global,
+                h_ahu_prev=self.h_ahu,
             )
-            d_ahu = out["delta_ahu"].numpy()
-            d_water = out["delta_water"].numpy()
-            d_zone = out["delta_zone"].numpy()
+            self.h_global = out["h_global_next"]
+            self.h_ahu = out["h_ahu_next"]
 
-        # 3. Cộng phần dư vào các AHU đang bật
-        for k in range(self.extractor.n_ahu):
-            if disc[k] == 0:
-                continue
-            cont[self.temp_indices[k]] += d_ahu[k, 0]
-            if k < len(self.pressure_indices):
-                cont[self.pressure_indices[k]] += d_ahu[k, 1]
-            if k < len(self.recirc_indices):
-                cont[self.recirc_indices[k]] += d_ahu[k, 2]
+            ahu_cont = out["ahu_cont_mean"].clamp(-1.0, 1.0).numpy()
+            water_cont = out["water_cont_mean"].clamp(-1.0, 1.0).numpy()
+            zone_cont = out["zone_cont_mean"].clamp(-1.0, 1.0).numpy()
 
-        # 4. Cộng phần dư vào hệ thống nước nóng HWS (chỉ khi HWS đang bật)
-        hws_on = (
-            0 <= self.water_discrete_idx < self.n_discrete
-            and disc[self.water_discrete_idx] == 1
+            if self.unlock_discrete:
+                ahu_disc = (out["ahu_disc_logits"] > 0.0).to(torch.int32).numpy()
+                hws_disc = int((out["hws_disc_logit"] > 0.0).item())
+            else:
+                ahu_disc = base_parts["base_ahu_disc"].astype(np.int32)
+                hws_disc = int(base_parts["base_hws_disc"])
+
+        return self.extractor.compose_env_action(
+            base_act=base_act,
+            ahu_cont=ahu_cont,
+            water_cont=water_cont,
+            zone_cont=zone_cont,
+            ahu_disc=ahu_disc,
+            hws_disc=hws_disc,
         )
-        if hws_on:
-            if self.water_indices:
-                cont[self.water_indices[0]] += d_water[0]
-            if len(self.pressure_indices) > self.extractor.n_ahu:
-                cont[self.pressure_indices[-1]] += d_water[1]
-
-        # 5. Cộng phần dư vào từng hộp VAV của các phòng
-        valid_d = self.extractor.zone_damper_act_idx >= 0
-        d_act_idx = self.extractor.zone_damper_act_idx[valid_d]
-        cont[d_act_idx] += d_zone[valid_d, 0]
-
-        if hws_on:
-            valid_r = self.extractor.zone_reheat_act_idx >= 0
-            r_act_idx = self.extractor.zone_reheat_act_idx[valid_r]
-            cont[r_act_idx] += d_zone[valid_r, 1]
-
-        return {
-            "continuous_action": np.clip(cont, -1.0, 1.0).astype(np.float32),
-            "discrete_action": disc.astype(np.int32),
-        }

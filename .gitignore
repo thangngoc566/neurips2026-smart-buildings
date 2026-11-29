@@ -44,3 +44,7 @@ checkpoints/
 *.pth
 *.ckpt
 *.onnx
+
+# Extra procedurally generated buildings & scenarios during training
+smart_buildings/generated_buildings/
+smart_buildings/generated_scenarios/
