@@ -1,16 +1,19 @@
-"""Mạng Đồ thị Không-Thời gian Hybrid Toàn diện (ResidualHeteroGNN v4).
+"""Mạng Đồ thị Không-Thời gian Hybrid Toàn diện (ResidualHeteroGNN v4.1).
 
-Nâng cấp kiến trúc cấp độ nghiên cứu:
+Nâng cấp kiến trúc & ổn định hóa v4.1:
 1. Truyền tin Không gian Vách ngăn (`Zone <-> Zone`): Học dòng truyền nhiệt qua tường
    giữa các phòng kề nhau từ `zone_edge_index`.
 2. Truyền tin Phân cấp Thiết bị (`Zone <-> AHU <-> Global/HWS`): Kết hợp cả Mean-Pool
    lẫn Max-Pool để nắm tải tổng và phòng lệch cực trị.
-3. Bộ nhớ Chuỗi Thời Gian (`GRUCell` ở cấp Global & AHU): Duy trì trạng thái ẩn xuyên
-   suốt 8,640 bước (30 ngày) để tự nhận diện quán tính nhiệt của tòa nhà ẩn lúc thi.
-4. Không gian Hành động Hybrid 100%:
-   - Continuous: Phủ kín toàn dải `[-1.0, +1.0]` quanh hành động nền `TeamV1` (Zero-Init).
-   - Discrete: Xuất `ahu_disc_logits (K,)` và `hws_disc_logit ()` neo quanh prior `TeamV1`
-     (`±2.8` logit ≈ 94.3% lúc khởi đầu), cho phép tự do lật công tắc Bật sớm / Tắt tiết kiệm.
+3. Bộ nhớ Chuỗi Thời Gian (`GRUCell` ở cấp Global & AHU + Cổng ReZero): Cổng `gru_gate`
+   khởi tạo bằng 0 giúp GNN hội tụ mượt từ vòng đầu rồi mở dần trí nhớ 30 ngày (8,640 bước).
+4. Tách Độc lập Gradient Critic khỏi Actor Backbone: Critic đọc cảm biến thô + biểu diễn
+   backbone đã `detach()` để Value Loss không bao giờ làm nhiễu trọng số Actor/GRU.
+5. Không gian Hành động Hybrid 100%:
+   - Continuous: Lấy mẫu đối xứng trong không gian `raw_mean` quanh 0 trước khi ánh xạ trơn
+     phủ kín `[-1.0, +1.0]` quanh hành động nền `TeamV1` (Zero-Init).
+   - Discrete: `PRIOR_LOGIT_STRENGTH = 3.8`, `MAX_LOGIT_SHIFT = 6.5` giảm lật nhầm vô cớ
+     nhưng vẫn cho phép tự do lật công tắc khi thực sự có lợi.
 """
 
 from __future__ import annotations
@@ -21,8 +24,9 @@ import torch.nn as nn
 from smart_buildings.ml.feature_extractor import AHU_DIM, GLOBAL_DIM, ZONE_DIM
 
 
-PRIOR_LOGIT_STRENGTH = 2.8
-MAX_LOGIT_SHIFT = 6.0
+PRIOR_LOGIT_STRENGTH = 3.8
+MAX_LOGIT_SHIFT = 6.5
+CRITIC_RAW_DIM = GLOBAL_DIM + AHU_DIM * 2 + ZONE_DIM * 2
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -37,15 +41,15 @@ def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
 def apply_full_range_residual(base: torch.Tensor, raw_delta: torch.Tensor) -> torch.Tensor:
     """ Ánh xạ khả vi trơn phủ trọn 100% miền [-1.0, +1.0] từ mọi điểm neo `base`.
 
-    Khi raw_delta = 0 -> kết quả bằng đúng `base` (Zero-Init = 100% TeamV1).
-    Khi raw_delta -> +inf -> tiến sát +1.0; khi raw_delta -> -inf -> tiến sát -1.0.
+    Hệ số 0.35 giữ độ nhạy dịu quanh `TeamV1` (giống v2), trong khi `raw_delta -> ±inf`
+    vẫn tiến sát 100% hai biên [-1.0, +1.0]. Khi raw_delta = 0 -> đúng bằng `base`.
     """
-    u = torch.tanh(raw_delta)
+    u = torch.tanh(0.35 * raw_delta)
     return base + torch.where(u >= 0.0, u * (1.0 - base), u * (1.0 + base))
 
 
 class ResidualHeteroGNN(nn.Module):
-    """Spatio-Temporal Heterogeneous GNN + GRU cho điều khiển Hybrid HVAC."""
+    """Spatio-Temporal Heterogeneous GNN + GRU v4.1 cho điều khiển Hybrid HVAC."""
 
     def __init__(self, hidden_dim: int = 96):
         super().__init__()
@@ -77,9 +81,11 @@ class ResidualHeteroGNN(nn.Module):
         self.ahu_spatial_upd = _mlp(hidden_dim * 4, hidden_dim, hidden_dim)
         self.global_spatial_upd = _mlp(hidden_dim * 3, hidden_dim, hidden_dim)
 
-        # 4. Bộ nhớ chuỗi thời gian GRUCell (Global & Per-AHU)
+        # 4. Bộ nhớ chuỗi thời gian GRUCell (Global & Per-AHU) + Cổng ReZero khởi tạo 0
         self.global_gru = nn.GRUCell(hidden_dim, hidden_dim)
         self.ahu_gru = nn.GRUCell(hidden_dim, hidden_dim)
+        self.gru_gate_g = nn.Parameter(torch.zeros(1))
+        self.gru_gate_a = nn.Parameter(torch.zeros(1))
         self.global_post_norm = nn.LayerNorm(hidden_dim)
         self.ahu_post_norm = nn.LayerNorm(hidden_dim)
 
@@ -108,13 +114,22 @@ class ResidualHeteroGNN(nn.Module):
             nn.init.zeros_(last_linear.weight)
             nn.init.zeros_(last_linear.bias)
 
-        # Độ lệch chuẩn khám phá Continuous cho PPO
-        self.ahu_log_std = nn.Parameter(torch.full((3,), -2.5))
-        self.water_log_std = nn.Parameter(torch.full((2,), -2.5))
-        self.zone_log_std = nn.Parameter(torch.full((2,), -2.5))
+        # Độ lệch chuẩn khám phá trong không gian residual tự do quanh 0 (std ≈ 0.10)
+        self.ahu_log_std = nn.Parameter(torch.full((3,), -2.3))
+        self.water_log_std = nn.Parameter(torch.full((2,), -2.3))
+        self.zone_log_std = nn.Parameter(torch.full((2,), -2.3))
 
-        # 8. Đầu ước lượng giá trị trạng thái V(s) (Critic Head)
-        self.value_head = _mlp(hidden_dim * 3, hidden_dim, 1)
+        # 8. Đầu ước lượng giá trị trạng thái V(s) (Critic tách độc lập gradient)
+        critic_in_dim = CRITIC_RAW_DIM + hidden_dim * 3
+        self.value_head = nn.Sequential(
+            nn.Linear(critic_in_dim, hidden_dim * 2),
+            nn.LayerNorm(hidden_dim * 2),
+            nn.SiLU(),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1),
+        )
 
     def init_hidden(
         self, n_ahu: int, device: torch.device | str = "cpu"
@@ -192,22 +207,26 @@ class ResidualHeteroGNN(nn.Module):
             torch.cat([h_g0, a_mean, a_max], dim=-1)
         )
 
-        # Bước C: Cập nhật bộ nhớ thời gian GRUCell xuyên suốt 8,640 bước
+        # Bước C: Cập nhật bộ nhớ thời gian GRUCell qua cổng ReZero (tránh bơm nhiễu vòng đầu)
         h_g_next = self.global_gru(g_spatial.unsqueeze(0), h_global_prev)  # (1, H)
         h_a_next = self.ahu_gru(a_spatial, h_ahu_prev)                     # (K, H)
 
-        h_g = self.global_post_norm(g_spatial + h_g_next.squeeze(0))
-        h_a = self.ahu_post_norm(a_spatial + h_a_next)
+        h_g = self.global_post_norm(g_spatial + torch.tanh(self.gru_gate_g) * h_g_next.squeeze(0))
+        h_a = self.ahu_post_norm(a_spatial + torch.tanh(self.gru_gate_a) * h_a_next)
 
         # Bước D: Truyền ngược ngữ cảnh không-thời gian xuống từng Zone
         parent_a = h_a[zone_to_ahu]
         g_for_z = h_g.unsqueeze(0).expand(n_zones, -1)
         h_z = h_z + self.zone_upd(torch.cat([h_z, parent_a, g_for_z], dim=-1))
 
-        # Bước E: Xuất toàn bộ không gian hành động Hybrid
-        ahu_cont_mean = apply_full_range_residual(base_ahu_cont, self.ahu_cont_head(h_a))
-        water_cont_mean = apply_full_range_residual(base_water_cont, self.water_cont_head(h_g))
-        zone_cont_mean = apply_full_range_residual(base_zone_cont, self.zone_cont_head(h_z))
+        # Bước E: Xuất không gian residual tự do & không gian hành động Hybrid
+        ahu_raw_mean = self.ahu_cont_head(h_a)
+        water_raw_mean = self.water_cont_head(h_g)
+        zone_raw_mean = self.zone_cont_head(h_z)
+
+        ahu_cont_mean = apply_full_range_residual(base_ahu_cont, ahu_raw_mean)
+        water_cont_mean = apply_full_range_residual(base_water_cont, water_raw_mean)
+        zone_cont_mean = apply_full_range_residual(base_zone_cont, zone_raw_mean)
 
         prior_ahu_logits = (2.0 * base_ahu_disc - 1.0) * PRIOR_LOGIT_STRENGTH
         prior_hws_logit = (2.0 * base_hws_disc - 1.0) * PRIOR_LOGIT_STRENGTH
@@ -219,18 +238,37 @@ class ResidualHeteroGNN(nn.Module):
             self.water_disc_head(h_g).squeeze(-1)
         )
 
-        critic_in = torch.cat([h_g, h_a.mean(dim=0), h_z.mean(dim=0)], dim=-1)
+        # Tách hoàn toàn gradient của Critic khỏi Actor Backbone
+        raw_critic = torch.cat(
+            [
+                global_feat,
+                ahu_feats.mean(dim=0),
+                ahu_feats.max(dim=0).values,
+                zone_feats.mean(dim=0),
+                zone_feats.max(dim=0).values,
+            ],
+            dim=-1,
+        )
+        critic_in = torch.cat(
+            [raw_critic, h_g.detach(), h_a.detach().mean(dim=0), h_z.detach().mean(dim=0)],
+            dim=-1,
+        )
         value = self.value_head(critic_in).squeeze(-1)
 
         return {
-            "ahu_cont_mean": ahu_cont_mean,     # (K, 3) in [-1, 1]
-            "water_cont_mean": water_cont_mean, # (2,)   in [-1, 1]
-            "zone_cont_mean": zone_cont_mean,   # (V, 2) in [-1, 1]
-            "ahu_disc_logits": ahu_disc_logits, # (K,)
-            "hws_disc_logit": hws_disc_logit,   # ()
-            "value": value,                     # ()
-            "h_global_next": h_g_next,          # (1, H)
-            "h_ahu_next": h_a_next,              # (K, H)
+            "ahu_cont_mean": ahu_cont_mean,         # (K, 3) in [-1, 1]
+            "water_cont_mean": water_cont_mean,     # (2,)   in [-1, 1]
+            "zone_cont_mean": zone_cont_mean,       # (V, 2) in [-1, 1]
+            "ahu_raw_mean": ahu_raw_mean,           # (K, 3) không gian tự do quanh 0
+            "water_raw_mean": water_raw_mean,       # (2,)
+            "zone_raw_mean": zone_raw_mean,         # (V, 2)
+            "ahu_disc_logits": ahu_disc_logits,     # (K,)
+            "hws_disc_logit": hws_disc_logit,       # ()
+            "prior_ahu_logits": prior_ahu_logits,   # (K,)
+            "prior_hws_logit": prior_hws_logit,     # ()
+            "value": value,                         # ()
+            "h_global_next": h_g_next,              # (1, H)
+            "h_ahu_next": h_a_next,                 # (K, H)
         }
 
     def forward_sequence(
@@ -317,8 +355,8 @@ class ResidualHeteroGNN(nn.Module):
         h_g_seq = torch.stack(h_g_steps, dim=0)  # (T, H)
         h_a_seq = torch.stack(h_a_steps, dim=0)  # (T, K, H)
 
-        h_g = self.global_post_norm(g_spatial + h_g_seq)
-        h_a = self.ahu_post_norm(a_spatial + h_a_seq)
+        h_g = self.global_post_norm(g_spatial + torch.tanh(self.gru_gate_g) * h_g_seq)
+        h_a = self.ahu_post_norm(a_spatial + torch.tanh(self.gru_gate_a) * h_a_seq)
 
         # Bước D: Truyền ngược ngữ cảnh xuống từng Zone cho cả T bước cùng lúc
         parent_a = h_a[:, zone_to_ahu, :]
@@ -326,9 +364,13 @@ class ResidualHeteroGNN(nn.Module):
         h_z = h_z + self.zone_upd(torch.cat([h_z, parent_a, g_for_z], dim=-1))
 
         # Bước E: Xuất đồng loạt toàn bộ đầu ra Actor & Critic
-        ahu_cont_mean = apply_full_range_residual(base_ahu_cont_seq, self.ahu_cont_head(h_a))
-        water_cont_mean = apply_full_range_residual(base_water_cont_seq, self.water_cont_head(h_g))
-        zone_cont_mean = apply_full_range_residual(base_zone_cont_seq, self.zone_cont_head(h_z))
+        ahu_raw_mean = self.ahu_cont_head(h_a)
+        water_raw_mean = self.water_cont_head(h_g)
+        zone_raw_mean = self.zone_cont_head(h_z)
+
+        ahu_cont_mean = apply_full_range_residual(base_ahu_cont_seq, ahu_raw_mean)
+        water_cont_mean = apply_full_range_residual(base_water_cont_seq, water_raw_mean)
+        zone_cont_mean = apply_full_range_residual(base_zone_cont_seq, zone_raw_mean)
 
         prior_ahu_logits = (2.0 * base_ahu_disc_seq - 1.0) * PRIOR_LOGIT_STRENGTH
         prior_hws_logit = (2.0 * base_hws_disc_seq - 1.0) * PRIOR_LOGIT_STRENGTH
@@ -340,16 +382,34 @@ class ResidualHeteroGNN(nn.Module):
             self.water_disc_head(h_g).squeeze(-1)
         )
 
-        critic_in = torch.cat([h_g, h_a.mean(dim=1), h_z.mean(dim=1)], dim=-1)
+        raw_critic = torch.cat(
+            [
+                global_seq,
+                ahu_seq.mean(dim=1),
+                ahu_seq.max(dim=1).values,
+                zone_seq.mean(dim=1),
+                zone_seq.max(dim=1).values,
+            ],
+            dim=-1,
+        )
+        critic_in = torch.cat(
+            [raw_critic, h_g.detach(), h_a.detach().mean(dim=1), h_z.detach().mean(dim=1)],
+            dim=-1,
+        )
         values = self.value_head(critic_in).squeeze(-1)
 
         return {
-            "ahu_cont_mean": ahu_cont_mean,     # (T, K, 3)
-            "water_cont_mean": water_cont_mean, # (T, 2)
-            "zone_cont_mean": zone_cont_mean,   # (T, V, 2)
-            "ahu_disc_logits": ahu_disc_logits, # (T, K)
-            "hws_disc_logit": hws_disc_logit,   # (T,)
-            "values": values,                   # (T,)
-            "h_global_next": h_g_cur,           # (1, H)
-            "h_ahu_next": h_a_cur,               # (K, H)
+            "ahu_cont_mean": ahu_cont_mean,         # (T, K, 3)
+            "water_cont_mean": water_cont_mean,     # (T, 2)
+            "zone_cont_mean": zone_cont_mean,       # (T, V, 2)
+            "ahu_raw_mean": ahu_raw_mean,           # (T, K, 3)
+            "water_raw_mean": water_raw_mean,       # (T, 2)
+            "zone_raw_mean": zone_raw_mean,         # (T, V, 2)
+            "ahu_disc_logits": ahu_disc_logits,     # (T, K)
+            "hws_disc_logit": hws_disc_logit,       # (T,)
+            "prior_ahu_logits": prior_ahu_logits,   # (T, K)
+            "prior_hws_logit": prior_hws_logit,     # (T,)
+            "values": values,                       # (T,)
+            "h_global_next": h_g_cur,               # (1, H)
+            "h_ahu_next": h_a_cur,                  # (K, H)
         }
