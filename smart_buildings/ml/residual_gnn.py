@@ -14,6 +14,11 @@ Nâng cấp kiến trúc & ổn định hóa v4.1:
      phủ kín `[-1.0, +1.0]` quanh hành động nền `TeamV1` (Zero-Init).
    - Discrete: `PRIOR_LOGIT_STRENGTH = 3.8`, `MAX_LOGIT_SHIFT = 6.5` giảm lật nhầm vô cớ
      nhưng vẫn cho phép tự do lật công tắc khi thực sự có lợi.
+6. Rào an toàn vùng lạnh (v4.2, `safety_guard=True`): khi TeamV1 đang BẬT một AHU mà cụm
+   phòng của nó có phòng thiếu nhiệt, hoặc đang BẬT HWS mà có phòng thiếu nhiệt / trời
+   ngoài < 5°C, logit "bật" bị ép >= GUARD_LOGIT -> mạng không thể tắt sưởi ở Fairbanks
+   (nguyên nhân chính khiến Fairbanks vọt lên 0.07-0.09 sau khi mở khóa công tắc ở v4.1).
+   Mặt nạ chỉ tính từ đặc trưng đầu vào nên rollout, PPO và nộp bài luôn khớp nhau.
 """
 
 from __future__ import annotations
@@ -27,6 +32,38 @@ from smart_buildings.ml.feature_extractor import AHU_DIM, GLOBAL_DIM, ZONE_DIM
 PRIOR_LOGIT_STRENGTH = 3.8
 MAX_LOGIT_SHIFT = 6.5
 CRITIC_RAW_DIM = GLOBAL_DIM + AHU_DIM * 2 + ZONE_DIM * 2
+
+# Rào an toàn vùng lạnh (xem docstring mục 6)
+GUARD_LOGIT = 12.0           # p(bật) >= 0.99999
+GUARD_OAT_K = 278.0          # trời ngoài < 5°C -> không tắt HWS khi TeamV1 đang bật
+_GLOBAL_OAT_IDX = 7          # global_feat[7] = (oat_k - 295) / 15
+_AHU_MAX_COLD_IDX = 16       # ahu_feats[:, 16] = max cold_shortfall/5 của cụm phòng
+
+
+def cold_safety_masks(
+    global_feat: torch.Tensor,
+    ahu_feats: torch.Tensor,
+    base_ahu_disc: torch.Tensor,
+    base_hws_disc: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mặt nạ (bool) các công tắc bắt buộc giữ BẬT. Chạy được cho 1 bước hoặc cả chuỗi T bước."""
+    cold_ahu = ahu_feats[..., _AHU_MAX_COLD_IDX] > 1e-6                  # (K,) | (T, K)
+    any_cold = cold_ahu.any(dim=-1)                                       # ()   | (T,)
+    oat_cold = global_feat[..., _GLOBAL_OAT_IDX] < (GUARD_OAT_K - 295.0) / 15.0
+    guard_ahu = (base_ahu_disc > 0.5) & cold_ahu
+    guard_hws = (base_hws_disc > 0.5) & (any_cold | oat_cold)
+    return guard_ahu, guard_hws
+
+
+def apply_cold_guard(
+    ahu_disc_logits: torch.Tensor,
+    hws_disc_logit: torch.Tensor,
+    guard_ahu: torch.Tensor,
+    guard_hws: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ahu_disc_logits = torch.where(guard_ahu, ahu_disc_logits.clamp(min=GUARD_LOGIT), ahu_disc_logits)
+    hws_disc_logit = torch.where(guard_hws, hws_disc_logit.clamp(min=GUARD_LOGIT), hws_disc_logit)
+    return ahu_disc_logits, hws_disc_logit
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -51,9 +88,11 @@ def apply_full_range_residual(base: torch.Tensor, raw_delta: torch.Tensor) -> to
 class ResidualHeteroGNN(nn.Module):
     """Spatio-Temporal Heterogeneous GNN + GRU v4.1 cho điều khiển Hybrid HVAC."""
 
-    def __init__(self, hidden_dim: int = 96):
+    def __init__(self, hidden_dim: int = 96, safety_guard: bool = False):
         super().__init__()
         self.hidden_dim = hidden_dim
+        # Không phải tham số học -> không nằm trong state_dict (checkpoint cũ vẫn nạp strict được)
+        self.safety_guard = bool(safety_guard)
 
         # 1. Bộ mã hóa đặc trưng nút
         self.global_enc = nn.Sequential(
@@ -237,6 +276,11 @@ class ResidualHeteroGNN(nn.Module):
         hws_disc_logit = prior_hws_logit + MAX_LOGIT_SHIFT * torch.tanh(
             self.water_disc_head(h_g).squeeze(-1)
         )
+        if self.safety_guard:
+            g_ahu, g_hws = cold_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc)
+            ahu_disc_logits, hws_disc_logit = apply_cold_guard(
+                ahu_disc_logits, hws_disc_logit, g_ahu, g_hws
+            )
 
         # Tách hoàn toàn gradient của Critic khỏi Actor Backbone
         raw_critic = torch.cat(
@@ -381,6 +425,11 @@ class ResidualHeteroGNN(nn.Module):
         hws_disc_logit = prior_hws_logit + MAX_LOGIT_SHIFT * torch.tanh(
             self.water_disc_head(h_g).squeeze(-1)
         )
+        if self.safety_guard:
+            g_ahu, g_hws = cold_safety_masks(global_seq, ahu_seq, base_ahu_disc_seq, base_hws_disc_seq)
+            ahu_disc_logits, hws_disc_logit = apply_cold_guard(
+                ahu_disc_logits, hws_disc_logit, g_ahu, g_hws
+            )
 
         raw_critic = torch.cat(
             [
