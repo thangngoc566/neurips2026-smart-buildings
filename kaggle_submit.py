@@ -1,4 +1,4 @@
-"""File nộp bài chuẩn Kaggle v4: Spatio-Temporal Hybrid GNN-GRU + 100% Sensors & Spatial Graph."""
+"""File nộp bài chuẩn Kaggle v4.1: Spatio-Temporal Hybrid GNN-GRU + 100% Sensors & Spatial Graph."""
 
 from collections import deque
 import math
@@ -48,6 +48,12 @@ def _find_checkpoint() -> Path | None:
             for p in Path("/kaggle/input").rglob("residual_gnn.pt")
             if "latest" not in p.name
         )
+        if len(matches) > 1:
+            print(
+                "[CANH BAO] Tim thay nhieu hon 1 file residual_gnn.pt trong /kaggle/input! "
+                "Hay go Dataset cu neu da gan Notebook Train:",
+                [str(m) for m in matches],
+            )
         if matches:
             return matches[0]
     local_candidates = [Path.cwd() / "checkpoints" / "residual_gnn.pt"]
@@ -75,8 +81,9 @@ from smart_buildings.smart_control.simulator import building_utils  # noqa: E402
 GLOBAL_DIM = 64
 AHU_DIM = 18
 ZONE_DIM = 16
-PRIOR_LOGIT_STRENGTH = 2.8
-MAX_LOGIT_SHIFT = 6.0
+PRIOR_LOGIT_STRENGTH = 3.8
+MAX_LOGIT_SHIFT = 6.5
+CRITIC_RAW_DIM = GLOBAL_DIM + AHU_DIM * 2 + ZONE_DIM * 2
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -89,7 +96,7 @@ def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
 
 
 def apply_full_range_residual(base: torch.Tensor, raw_delta: torch.Tensor) -> torch.Tensor:
-    u = torch.tanh(raw_delta)
+    u = torch.tanh(0.35 * raw_delta)
     return base + torch.where(u >= 0.0, u * (1.0 - base), u * (1.0 + base))
 
 
@@ -117,6 +124,8 @@ class ResidualHeteroGNN(nn.Module):
 
         self.global_gru = nn.GRUCell(hidden_dim, hidden_dim)
         self.ahu_gru = nn.GRUCell(hidden_dim, hidden_dim)
+        self.gru_gate_g = nn.Parameter(torch.zeros(1))
+        self.gru_gate_a = nn.Parameter(torch.zeros(1))
         self.global_post_norm = nn.LayerNorm(hidden_dim)
         self.ahu_post_norm = nn.LayerNorm(hidden_dim)
 
@@ -140,10 +149,20 @@ class ResidualHeteroGNN(nn.Module):
             nn.init.zeros_(last_linear.weight)
             nn.init.zeros_(last_linear.bias)
 
-        self.ahu_log_std = nn.Parameter(torch.full((3,), -2.5))
-        self.water_log_std = nn.Parameter(torch.full((2,), -2.5))
-        self.zone_log_std = nn.Parameter(torch.full((2,), -2.5))
-        self.value_head = _mlp(hidden_dim * 3, hidden_dim, 1)
+        self.ahu_log_std = nn.Parameter(torch.full((3,), -2.3))
+        self.water_log_std = nn.Parameter(torch.full((2,), -2.3))
+        self.zone_log_std = nn.Parameter(torch.full((2,), -2.3))
+
+        critic_in_dim = CRITIC_RAW_DIM + hidden_dim * 3
+        self.value_head = nn.Sequential(
+            nn.Linear(critic_in_dim, hidden_dim * 2),
+            nn.LayerNorm(hidden_dim * 2),
+            nn.SiLU(),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1),
+        )
 
     def init_hidden(
         self, n_ahu: int, device: torch.device | str = "cpu"
@@ -223,16 +242,20 @@ class ResidualHeteroGNN(nn.Module):
         h_g_next = self.global_gru(g_spatial.unsqueeze(0), h_global_prev)
         h_a_next = self.ahu_gru(a_spatial, h_ahu_prev)
 
-        h_g = self.global_post_norm(g_spatial + h_g_next.squeeze(0))
-        h_a = self.ahu_post_norm(a_spatial + h_a_next)
+        h_g = self.global_post_norm(g_spatial + torch.tanh(self.gru_gate_g) * h_g_next.squeeze(0))
+        h_a = self.ahu_post_norm(a_spatial + torch.tanh(self.gru_gate_a) * h_a_next)
 
         parent_a = h_a[zone_to_ahu]
         g_for_z = h_g.unsqueeze(0).expand(n_zones, -1)
         h_z = h_z + self.zone_upd(torch.cat([h_z, parent_a, g_for_z], dim=-1))
 
-        ahu_cont_mean = apply_full_range_residual(base_ahu_cont, self.ahu_cont_head(h_a))
-        water_cont_mean = apply_full_range_residual(base_water_cont, self.water_cont_head(h_g))
-        zone_cont_mean = apply_full_range_residual(base_zone_cont, self.zone_cont_head(h_z))
+        ahu_raw_mean = self.ahu_cont_head(h_a)
+        water_raw_mean = self.water_cont_head(h_g)
+        zone_raw_mean = self.zone_cont_head(h_z)
+
+        ahu_cont_mean = apply_full_range_residual(base_ahu_cont, ahu_raw_mean)
+        water_cont_mean = apply_full_range_residual(base_water_cont, water_raw_mean)
+        zone_cont_mean = apply_full_range_residual(base_zone_cont, zone_raw_mean)
 
         prior_ahu_logits = (2.0 * base_ahu_disc - 1.0) * PRIOR_LOGIT_STRENGTH
         prior_hws_logit = (2.0 * base_hws_disc - 1.0) * PRIOR_LOGIT_STRENGTH
@@ -248,6 +271,9 @@ class ResidualHeteroGNN(nn.Module):
             "ahu_cont_mean": ahu_cont_mean,
             "water_cont_mean": water_cont_mean,
             "zone_cont_mean": zone_cont_mean,
+            "ahu_raw_mean": ahu_raw_mean,
+            "water_raw_mean": water_raw_mean,
+            "zone_raw_mean": zone_raw_mean,
             "ahu_disc_logits": ahu_disc_logits,
             "hws_disc_logit": hws_disc_logit,
             "h_global_next": h_g_next,
@@ -567,7 +593,7 @@ class BuildingGraphExtractor:
                 (z_temps_k - band_center) / 3.0,
                 cold_shortfall / 5.0,
                 hot_excess / 5.0,
-                z_dt * 2.0,
+                np.clip(z_dt * 2.0, -3.0, 3.0),
                 (self._safe_vec(obs, self.zone_heat_sp_idx, low_k) - 292.0) / 5.0,
                 (self._safe_vec(obs, self.zone_cool_sp_idx, high_k) - 297.0) / 5.0,
                 self._safe_vec(obs, self.zone_damper_obs_idx, -0.8),
@@ -631,7 +657,7 @@ class BuildingGraphExtractor:
                 self._safe_read(obs, self.hws_run_status_idx, 0.0),
                 self._safe_read(obs, self.hws_run_cmd_idx, 0.0),
                 (oat_k - 295.0) / 15.0,
-                oat_delta_1h / 5.0,
+                float(np.clip(oat_delta_1h / 5.0, -3.0, 3.0)),
                 cmode_now,
                 cmode_soon,
                 occ,
@@ -792,7 +818,9 @@ class TeamV1Core(PIDWaterResetPolicy):
 
 
 class SubmissionPolicy(Policy):
-    """Phiên bản nộp bài v4: Spatio-Temporal GNN + GRU 30 ngày + Hybrid Action 100%."""
+    """Phiên bản nộp bài v4.1: Spatio-Temporal GNN + ReZero GRU 30 ngày + Hybrid Action 100%."""
+
+    _logged_ckpt = False
 
     def __init__(self, building_meta_data: dict[str, Any], action_spec: Any):
         super().__init__(building_meta_data, action_spec)
@@ -803,18 +831,42 @@ class SubmissionPolicy(Policy):
         self.has_weights = False
         self.unlock_discrete = True
 
+        loaded_iter: Any = "?"
+        loaded_mae: Any = None
+        loaded_ver: Any = "?"
+
         if CHECKPOINT_PATH is not None and CHECKPOINT_PATH.exists():
             try:
                 state = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
                 if isinstance(state, dict) and "model_state_dict" in state:
                     self.model.load_state_dict(state["model_state_dict"])
                     self.unlock_discrete = bool(state.get("unlock_discrete", True))
+                    loaded_iter = state.get("iter", "?")
+                    loaded_mae = state.get("val_mae", None)
+                    loaded_ver = state.get("version", "?")
                 else:
                     self.model.load_state_dict(state)
                 self.has_weights = True
             except RuntimeError:
                 print(f"[SubmissionPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({CHECKPOINT_PATH.name}), fallback về TeamV1.")
                 self.has_weights = False
+
+        if not SubmissionPolicy._logged_ckpt:
+            SubmissionPolicy._logged_ckpt = True
+            if self.has_weights:
+                mae_str = f"{float(loaded_mae):.5f}" if isinstance(loaded_mae, (int, float)) else "?"
+                print(
+                    f"[SubmissionPolicy v4.1] Loaded {CHECKPOINT_PATH} | ver={loaded_ver} | "
+                    f"iter={loaded_iter} | val_mae={mae_str} | unlock_discrete={self.unlock_discrete} | "
+                    f"has_weights={self.has_weights}"
+                )
+                if isinstance(loaded_iter, int) and loaded_iter == 0:
+                    print("  [CANH BAO] Checkpoint dang o Iter 0 (chua co cap nhat nao vuot qua TeamV1)!")
+            else:
+                print(
+                    f"[SubmissionPolicy v4.1] Chua nap duoc trong so tuong thich (path={CHECKPOINT_PATH}) "
+                    "-> dang chay thuan TeamV1 (has_weights=False)!"
+                )
 
         # Bộ nhớ GRU tự động khởi tạo mới ở đầu mỗi kịch bản 30 ngày và giữ suốt 8,640 bước
         self.h_global, self.h_ahu = self.model.init_hidden(
@@ -899,7 +951,7 @@ if __name__ == "__main__":
         os.environ["HEARTH_HOST_SMART_BUILDINGS_MAX_STEPS"] = "12"
         smoke_dir = _prepare_smoke_mount(DATA_ROOT)
         server.run(competition_data_folder=str(smoke_dir))
-        print("Kaggle v4 Commit Smoke Test OK -> Sẵn sàng bấm Submit!")
+        print("Kaggle v4.1 Commit Smoke Test OK -> Sẵn sàng bấm Submit!")
     else:
         from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
 
@@ -912,7 +964,7 @@ if __name__ == "__main__":
         for _ in range(5):
             obs, _, _, _, _ = env.step(pol.get_action(obs))
         print(
-            "Local v4 SubmissionPolicy check OK! has_weights =",
+            "Local v4.1 SubmissionPolicy check OK! has_weights =",
             pol.has_weights,
             "| unlock_discrete =",
             pol.unlock_discrete,

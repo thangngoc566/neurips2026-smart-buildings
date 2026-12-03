@@ -1,4 +1,4 @@
-"""Policy AI Hybrid Không-Thời gian (TeamGNNPolicy v4: TeamV1 + Spatio-Temporal GNN-GRU)."""
+"""Policy AI Hybrid Không-Thời gian (TeamGNNPolicy v4.1: TeamV1 + Spatio-Temporal GNN-GRU)."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ class TeamGNNPolicy:
                 else:
                     self.model.load_state_dict(state)
             except RuntimeError:
-                print(f"[TeamGNNPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({ckpt.name}), dùng khởi tạo v4.")
+                print(f"[TeamGNNPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({ckpt.name}), dùng khởi tạo v4.1.")
 
         self.h_global, self.h_ahu = self.model.init_hidden(
             self.extractor.n_ahu, device="cpu"
