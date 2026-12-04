@@ -29,8 +29,9 @@ class TeamGNNPolicy:
         action_spec: Any,
         checkpoint_path: str | Path | None = None,
         safety_guard: bool | None = None,
+        residual_scale: float | None = None,
     ):
-        """`safety_guard=None` -> theo metadata checkpoint (checkpoint cũ không có -> False)."""
+        """`safety_guard=None` / `residual_scale=None` -> tự đọc theo metadata checkpoint."""
         self.base_policy = TeamV1Policy(building_meta_data, action_spec)
         self.extractor = BuildingGraphExtractor(building_meta_data)
         self.model = ResidualHeteroGNN(hidden_dim=96)
@@ -38,6 +39,7 @@ class TeamGNNPolicy:
         self.unlock_discrete = True
         self.has_weights = False
         ckpt_guard = False
+        ckpt_residual_scale = 1.0
 
         ckpt = Path(checkpoint_path) if checkpoint_path else DEFAULT_CHECKPOINT
         if ckpt.exists():
@@ -47,13 +49,15 @@ class TeamGNNPolicy:
                     self.model.load_state_dict(state["model_state_dict"])
                     self.unlock_discrete = bool(state.get("unlock_discrete", True))
                     ckpt_guard = bool(state.get("safety_guard", False))
+                    ckpt_residual_scale = float(state.get("residual_scale", 1.0))
                 else:
                     self.model.load_state_dict(state)
                 self.has_weights = True
             except RuntimeError:
-                print(f"[TeamGNNPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({ckpt.name}), dùng khởi tạo v4.1.")
+                print(f"[TeamGNNPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({ckpt.name}), dùng khởi tạo v4.3.")
 
         self.model.safety_guard = ckpt_guard if safety_guard is None else bool(safety_guard)
+        self.model.residual_scale = ckpt_residual_scale if residual_scale is None else float(residual_scale)
         self.h_global, self.h_ahu = self.model.init_hidden(
             self.extractor.n_ahu, device="cpu"
         )

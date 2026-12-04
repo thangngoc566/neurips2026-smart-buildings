@@ -1,4 +1,35 @@
-# PPO v4.2 — hướng dẫn train / test / nộp trên Kaggle (nhánh `nghia`)
+# PPO v4.3b / v4.2 — hướng dẫn train / test / chẩn đoán / nộp trên Kaggle
+
+## v4.3b & v4.3 nâng cấp gì thêm trên nền v4.2 (`ngot`)?
+- **Sửa bug nghiêm trọng trong `scenario_split.py`:** chuyển vòng lặp tạo `test_pairs` vào đúng nhánh `if use_generated:` để `eval_test.py` chạy được đủ 12 kịch bản held-out (và `--no-generated` không lỗi).
+- **Rào an toàn 2 chiều + giới hạn biên Continuous (`residual_scale=0.45`):** `comfort_safety_masks` chặn tắt nhầm AHU cả khi thiếu nhiệt lẫn quá nóng (cộng giữ HWS vùng lạnh), đồng thời giới hạn độ lệch Continuous mặc định ở `0.45` (tương thích 100% checkpoint v4.1/v4.2 cũ).
+- **Phân tầng khí hậu theo nhiệt độ 30 ngày thật (`weather_mean_temp_c`):** chia đúng nhóm `Lạnh (<15°C)` / `Nóng (>=25°C)` / `Ôn hòa` (không còn xếp nhầm theo tên thành phố), rải đều cực trị mùa đông/hè qua mọi lượt 4 Worker.
+- **Chuẩn hóa Advantage theo từng Worker (v4.3b):** mỗi Worker chuẩn hóa riêng Advantage của quỹ đạo mình (kèm sàn `std >= 0.05` & kẹp `[-5, 5]`), tránh việc 1 kịch bản cực đoan như `fairbanks_1` áp đảo toàn bộ gradient của các Worker khác mà không thổi phồng nhiễu cuối tuần.
+- **Weight EMA (`--ema-decay 0.95`, mặc định bật, `0` để tắt):** duy trì bản trung bình trượt trọng số (warmup ấm từ bước đầu), dùng chính EMA để chấm Validation & lưu `residual_gnn.pt` / `*_itNNNN.pt` (chi phí chấm Validation giữ nguyên 1×), trong khi rollout & `residual_gnn_latest.pt` luôn dùng trọng số live đúng chuẩn on-policy PPO (kèm lưu `ema_state_dict` để `--resume-from` nối tiếp mượt).
+- **Tầm nhìn `--gamma` & phanh KL chặt hơn (v4.3b):** hạ `--target-kl` mặc định từ `0.025 -> 0.015`; hỗ trợ thử `--gamma 0.99` (tự động nới `v_clip=3.0`, `v_beta=1.0` cho Critic tương thích biên Return cao).
+- **Ổn định PPO & BPTT sâu hơn:** phanh `target_kl` ngay sau từng minibatch, mask đúng damper của AHU đang tắt & công tắc bị rào an toàn, tăng `--seq-len 32`, `--seqs-per-minibatch 8`, `--val-steps 864`, `--discrete-warmup-frac 0.45`, và bỏ `weight_decay` lên `gru_gate`/`log_std`/LayerNorm.
+
+**Lệnh train khuyên dùng trên Kaggle GPU (nhánh `ngot`):**
+```bash
+# 1) Chuẩn v4.3b (Full Hybrid + Per-Worker Adv Norm + EMA 0.95 + gamma=0.98 + eval dày mỗi 15 vòng):
+python train_ppo.py --num-workers 4 --max-hours 11.0 --eval-every 15 --save-path /kaggle/working/residual_gnn.pt
+
+# 2) Thử nghiệm tầm nhìn dài (gamma=0.99, tự nới Critic v_clip=3.0) trên phiên riêng để so Validation:
+python train_ppo.py --num-workers 4 --max-hours 11.0 --eval-every 15 --gamma 0.99 --save-path /kaggle/working/residual_gnn.pt
+
+# 3) Ablation chỉ tối ưu Continuous (khóa công tắc Bật/Tắt theo TeamV1 như v2 LB 0.05116):
+python train_ppo.py --num-workers 4 --max-hours 11.0 --eval-every 15 --discrete-warmup-frac 1.1 --save-path /kaggle/working/residual_gnn.pt
+```
+
+**Chẩn đoán Nhóm 1 — "Ai thắng ở đâu" & kiểm đếm lật công tắc (30 ngày trên Kaggle CPU 4 nhân):**
+```bash
+python eval_diagnostic.py --preset heavy --days 30 --workers 4 --guard ckpt \
+    --v2-ckpt /kaggle/input/<thu-muc>/v2_05116.pt \
+    --ckpts /kaggle/input/<thu-muc>/v4_iter220.pt /kaggle/input/<thu-muc>/v4_iter405.pt /kaggle/working/residual_gnn.pt \
+    --out /kaggle/working/diagnostic_heavy_30d.csv
+```
+
+---
 
 ## v4.2 khác v4.1 thế nào
 
