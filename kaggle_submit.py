@@ -1,4 +1,4 @@
-"""File nộp bài chuẩn Kaggle v4.1: Spatio-Temporal Hybrid GNN-GRU + 100% Sensors & Spatial Graph."""
+"""File nộp bài chuẩn Kaggle v4.1/v4.2 (chọn checkpoint qua CKPT_NAME): Spatio-Temporal Hybrid GNN-GRU + 100% Sensors & Spatial Graph."""
 
 from collections import deque
 import math
@@ -41,26 +41,31 @@ def _setup_paths() -> Path:
     raise FileNotFoundError("Không tìm thấy smart_buildings và kaggle_evaluation!")
 
 
-def _find_checkpoint() -> Path | None:
+# ============================================================================
+# CHỌN CHECKPOINT ĐỂ NỘP (chỉ cần sửa 2 dòng này)
+#   "residual_gnn.pt"         -> bản tốt nhất qua cổng Validation an toàn (mặc định)
+#   "residual_gnn_latest.pt"  -> bản cuối phiên (vd. iter 405 của lần train v4.1)
+#   "residual_gnn_it0300.pt"  -> bản Validation ở một vòng cụ thể
+# SAFETY_GUARD: None = theo metadata checkpoint | True/False = ép bật/tắt rào an toàn vùng lạnh
+# ============================================================================
+CKPT_NAME = os.getenv("SB_CKPT_NAME", "residual_gnn.pt")
+SAFETY_GUARD: bool | None = None
+
+
+def _find_checkpoint(name: str = CKPT_NAME) -> Path | None:
     if Path("/kaggle/input").exists():
-        matches = sorted(
-            p
-            for p in Path("/kaggle/input").rglob("residual_gnn.pt")
-            if "latest" not in p.name
-        )
+        matches = sorted(Path("/kaggle/input").rglob(name))
         if len(matches) > 1:
             print(
-                "[CANH BAO] Tim thay nhieu hon 1 file residual_gnn.pt trong /kaggle/input! "
-                "Hay go Dataset cu neu da gan Notebook Train:",
+                f"[CANH BAO] Tim thay nhieu hon 1 file {name} trong /kaggle/input! "
+                "Dang dung file dau tien; hay go Dataset/Notebook cu neu khong dung:",
                 [str(m) for m in matches],
             )
         if matches:
             return matches[0]
-    local_candidates = [Path.cwd() / "checkpoints" / "residual_gnn.pt"]
+    local_candidates = [Path.cwd() / "checkpoints" / name]
     if "__file__" in globals():
-        local_candidates.insert(
-            0, Path(__file__).resolve().parent / "checkpoints" / "residual_gnn.pt"
-        )
+        local_candidates.insert(0, Path(__file__).resolve().parent / "checkpoints" / name)
     for p in local_candidates:
         if p.exists():
             return p
@@ -84,6 +89,18 @@ ZONE_DIM = 16
 PRIOR_LOGIT_STRENGTH = 3.8
 MAX_LOGIT_SHIFT = 6.5
 CRITIC_RAW_DIM = GLOBAL_DIM + AHU_DIM * 2 + ZONE_DIM * 2
+GUARD_LOGIT = 12.0
+GUARD_OAT_K = 278.0
+
+
+def cold_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc):
+    """Bản sao y hệt smart_buildings/ml/residual_gnn.py::cold_safety_masks."""
+    cold_ahu = ahu_feats[..., 16] > 1e-6
+    any_cold = cold_ahu.any(dim=-1)
+    oat_cold = global_feat[..., 7] < (GUARD_OAT_K - 295.0) / 15.0
+    guard_ahu = (base_ahu_disc > 0.5) & cold_ahu
+    guard_hws = (base_hws_disc > 0.5) & (any_cold | oat_cold)
+    return guard_ahu, guard_hws
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -101,8 +118,9 @@ def apply_full_range_residual(base: torch.Tensor, raw_delta: torch.Tensor) -> to
 
 
 class ResidualHeteroGNN(nn.Module):
-    def __init__(self, hidden_dim: int = 96):
+    def __init__(self, hidden_dim: int = 96, safety_guard: bool = False):
         super().__init__()
+        self.safety_guard = bool(safety_guard)
         self.hidden_dim = hidden_dim
 
         self.global_enc = nn.Sequential(
@@ -266,6 +284,10 @@ class ResidualHeteroGNN(nn.Module):
         hws_disc_logit = prior_hws_logit + MAX_LOGIT_SHIFT * torch.tanh(
             self.water_disc_head(h_g).squeeze(-1)
         )
+        if self.safety_guard:
+            g_ahu, g_hws = cold_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc)
+            ahu_disc_logits = torch.where(g_ahu, ahu_disc_logits.clamp(min=GUARD_LOGIT), ahu_disc_logits)
+            hws_disc_logit = torch.where(g_hws, hws_disc_logit.clamp(min=GUARD_LOGIT), hws_disc_logit)
 
         return {
             "ahu_cont_mean": ahu_cont_mean,
@@ -834,6 +856,7 @@ class SubmissionPolicy(Policy):
         loaded_iter: Any = "?"
         loaded_mae: Any = None
         loaded_ver: Any = "?"
+        ckpt_guard = False
 
         if CHECKPOINT_PATH is not None and CHECKPOINT_PATH.exists():
             try:
@@ -844,12 +867,15 @@ class SubmissionPolicy(Policy):
                     loaded_iter = state.get("iter", "?")
                     loaded_mae = state.get("val_mae", None)
                     loaded_ver = state.get("version", "?")
+                    ckpt_guard = bool(state.get("safety_guard", False))
                 else:
                     self.model.load_state_dict(state)
                 self.has_weights = True
             except RuntimeError:
                 print(f"[SubmissionPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({CHECKPOINT_PATH.name}), fallback về TeamV1.")
                 self.has_weights = False
+
+        self.model.safety_guard = ckpt_guard if SAFETY_GUARD is None else bool(SAFETY_GUARD)
 
         if not SubmissionPolicy._logged_ckpt:
             SubmissionPolicy._logged_ckpt = True
@@ -858,7 +884,7 @@ class SubmissionPolicy(Policy):
                 print(
                     f"[SubmissionPolicy v4.1] Loaded {CHECKPOINT_PATH} | ver={loaded_ver} | "
                     f"iter={loaded_iter} | val_mae={mae_str} | unlock_discrete={self.unlock_discrete} | "
-                    f"has_weights={self.has_weights}"
+                    f"safety_guard={self.model.safety_guard} | has_weights={self.has_weights}"
                 )
                 if isinstance(loaded_iter, int) and loaded_iter == 0:
                     print("  [CANH BAO] Checkpoint dang o Iter 0 (chua co cap nhat nao vuot qua TeamV1)!")
