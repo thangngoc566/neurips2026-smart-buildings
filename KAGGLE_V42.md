@@ -9,6 +9,7 @@
 | 4 worker luôn ở cùng ngày trong tuần → mỗi lần cập nhật chỉ thấy toàn ngày thường hoặc toàn cuối tuần | Worker lệch pha 2 ngày/worker + rollout 576 bước (2 ngày) |
 | Validation 2 ngày bắt đầu Chủ nhật 06:00 (8 giờ đầu reward = 0, Chủ nhật gần như không phạt) | Chạy 1 ngày khởi động không chấm, rồi **chấm Thứ Hai + Thứ Ba**; 8 kịch bản, chia động cho worker rảnh |
 | Chọn checkpoint theo trung bình → iter 220 thắng nhờ Denver/Minneapolis nhưng Fairbanks tệ hơn 45% | **Cổng an toàn**: phải thắng TeamV1 về trung bình **và** không kịch bản nào tệ hơn TeamV1 quá 5%. TeamV1 được đo lại đầu mỗi phiên |
+| Validation không có kịch bản rét/nóng cực đoan, trong khi 6/30 kịch bản (fairbanks_1, phoenix_4/5, singapore_4...) chiếm 47% tổng điểm phạt | (v4.2b) Thêm `fairbanks_1` (tới -42°C) và `phoenix_5` (tới 46°C) trên 2 tòa nhà Validation sinh mới → 10 kịch bản; log in thêm tỷ lệ trên 8 kịch bản cũ để so với phiên 1 |
 | Chỉ giữ 2 file .pt | Lưu **mọi** checkpoint Validation `residual_gnn_itNNNN.pt` + `val_history.csv` + `val_summary.json` |
 | Dừng ở 6.3h vì hết `--epochs 1` | LR cosine + mở khóa công tắc tính theo **tiến độ thời gian** → dùng trọn `--max-hours 11` |
 
@@ -32,6 +33,7 @@ python train_ppo.py --num-workers 4 --max-hours 11.0 --lr 1e-4 \
 python train_ppo.py --num-workers 4 --max-hours 11.0 --save-path /kaggle/working/residual_gnn.pt
 ```
 
+Phiên nối tiếp: thêm `"--eval-every", "10"` vào lệnh train trong notebook (kết quả dao động mạnh sau khi mở khóa công tắc, chấm dày hơn để bắt bản tốt).
 Đừng truyền `--epochs 1.0` nữa (mặc định 3.0 chỉ là trần; phiên dừng theo `--max-hours`).
 Phiên tiếp theo: gắn Output phiên trước làm Input và thêm `--resume-from /kaggle/input/<output-phien-truoc>`.
 

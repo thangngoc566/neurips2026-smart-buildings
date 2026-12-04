@@ -6,9 +6,9 @@ thời tiết chưa công bố. Vì vậy:
 - TRAIN (60 kịch bản x 30 ngày):
     * 5 tòa nhà có sẵn (1, 2, 4, 5, 7) x 6 thành phố = 30 kịch bản (minneapolis tự sinh).
     * 6 tòa nhà sinh mới x 5 thành phố = 30 kịch bản.
-- VALIDATION (8 kịch bản, chọn checkpoint):
+- VALIDATION (10 kịch bản, chọn checkpoint):
     * building_train_8 x 6 thành phố (giữ nguyên bộ cũ để so sánh với log v4.1).
-    * 2 tòa nhà sinh mới chưa từng train: 1 kịch bản lạnh (fairbanks) + 1 nóng (phoenix).
+    * 2 tòa nhà sinh mới chưa từng train: 1 lạnh + 1 nóng thường, 1 rét cực đoan (fairbanks_1) + 1 nóng cực đoan (phoenix_5).
 - TEST (chỉ chạy SAU khi train, `eval_test.py`): 2 tòa nhà sinh mới khác x 6 thành phố, dùng
   đúng 12 dải thời tiết (2/thành phố) KHÔNG xuất hiện ở bất kỳ kịch bản Train/Validation nào.
 
@@ -54,6 +54,9 @@ SHIPPED_LIKE_RANGES = {"width": (300, 450), "height": (180, 310), "min_room_size
 GEN_START_SEED = 500
 N_GEN_TRAIN, N_GEN_VAL, N_GEN_TEST = 6, 2, 2
 VAL_GEN_WEATHERS = ["fairbanks_5", "phoenix_6"]  # 1 lạnh + 1 nóng cho 2 tòa nhà Validation sinh mới
+# Kịch bản CỰC ĐOAN (v4.2b): điểm thi dồn vào vài kịch bản rét/nóng cực độ (fairbanks_1 tới -42°C,
+# phoenix_5 tới 46°C) -> thêm vào Validation (cuối danh sách) để cổng an toàn bắt được checkpoint sập ở đó.
+VAL_GEN_EXTREME = ["fairbanks_1", "phoenix_5"]
 
 
 def scenario_dir(building: str, weather: str) -> Path:
@@ -178,12 +181,18 @@ def build_split(use_generated: bool = True) -> dict[str, list[Path]]:
             train_pairs.extend((b, w) for w in _gen_train_weathers(i))
         for b, w in zip(g_val, VAL_GEN_WEATHERS):
             val_pairs.append((b, w))
+        n_core = len(val_pairs)  # 8 kịch bản như phiên 1 (so sánh được với log cũ)
+        for b, w in zip(g_val, VAL_GEN_EXTREME):
+            val_pairs.append((b, w))
+    else:
+        n_core = len(val_pairs)
         for k, b in enumerate(g_test):
             test_pairs.extend((b, f"{c}_{TEST_STRIPS[c][k % 2]}") for c in CITIES)
 
     return {
         "train": [scenario_dir(b, w) for b, w in train_pairs],
         "val": [scenario_dir(b, w) for b, w in val_pairs],
+        "val_core_n": n_core,  # type: ignore[dict-item]
         # Test được sinh lười (eval_test.py gọi scenario_dir) để train không tốn thời gian
         "test_pairs": test_pairs,  # type: ignore[dict-item]
     }

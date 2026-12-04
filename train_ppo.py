@@ -927,6 +927,8 @@ def main() -> None:
         split = build_split(use_generated=False)
     train_dirs: list[Path] = split["train"]
     val_dirs = [d.as_posix() for d in split["val"]]
+    n_core = int(split.get("val_core_n", len(val_dirs)))
+    core_keys = [short_key(d) for d in val_dirs[:n_core]]
     print(
         f"Dữ liệu ({time.time() - t_data:.0f}s): Train {len(train_dirs)} kịch bản x 30 ngày "
         f"| Validation {len(val_dirs)} kịch bản: {', '.join(short_key(d) for d in val_dirs)}"
@@ -1027,7 +1029,12 @@ def main() -> None:
                 None, val_dirs, args.val_warmup_steps, args.val_steps, unlock_discrete=False, mode="base"
             )
             detail = " | ".join(f"{k}:{v:.4f}" for k, v in base_per.items())
-            print(f"[Mốc TeamV1] Val MAE = {base_mean:.5f} ({time.time() - t_v0:.0f}s)\n  {detail}", flush=True)
+            base_core = float(np.mean([base_per[k] for k in core_keys]))
+            print(
+                f"[Mốc TeamV1] Val MAE = {base_mean:.5f} ({len(val_dirs)} kịch bản) | {n_core} kịch bản cũ = "
+                f"{base_core:.5f} ({time.time() - t_v0:.0f}s)\n  {detail}",
+                flush=True,
+            )
 
         unlock_disc = resumed_unlocked
         for it in range(1, total_iters + 1):
@@ -1100,6 +1107,8 @@ def main() -> None:
                 worst_key = max(ratios, key=ratios.get)
                 worst = ratios[worst_key]
                 mean_base = float(np.mean(list(base_per.values())))
+                core_score = float(np.mean([per[k] for k in core_keys]))
+                core_base = float(np.mean([base_per[k] for k in core_keys]))
                 # Cổng an toàn: (1) thắng TeamV1 về trung bình, (2) không kịch bản nào tệ hơn TeamV1 quá gate_tol
                 passes = score < mean_base and worst <= 1.0 + args.gate_tol
                 payload = {
@@ -1119,8 +1128,8 @@ def main() -> None:
                 with history_csv.open("a", newline="", encoding="utf-8") as f:
                     w = csv.writer(f)
                     if new_header:
-                        w.writerow(["iter", "unlock", "val_mae", "worst_ratio", "passes_gate", *per.keys()])
-                    w.writerow([global_it, int(unlock_disc), f"{score:.6f}", f"{worst:.4f}", int(passes),
+                        w.writerow(["iter", "unlock", "val_mae", "core_mae", "worst_ratio", "passes_gate", *per.keys()])
+                    w.writerow([global_it, int(unlock_disc), f"{score:.6f}", f"{core_score:.6f}", f"{worst:.4f}", int(passes),
                                 *(f"{v:.6f}" for v in per.values())])
 
                 detail = " | ".join(f"{k}:{per[k]:.4f}({ratios[k]:.2f}x)" for k in per)
@@ -1135,7 +1144,7 @@ def main() -> None:
                 else:
                     verdict = f"--> [Không vượt kỷ lục {best_score:.5f}]"
                 print(
-                    f"  [Val @ Iter {global_it}] MAE = {score:.5f} (TeamV1 {mean_base:.5f}, {score / max(1e-9, mean_base):.3f}x) "
+                    f"  [Val @ Iter {global_it}] MAE = {score:.5f} (TeamV1 {mean_base:.5f}, {score / max(1e-9, mean_base):.3f}x | {n_core} kịch bản cũ {core_score / max(1e-9, core_base):.3f}x) "
                     f"{verdict} ({time.time() - t_ev:.0f}s)\n      {detail}",
                     flush=True,
                 )
