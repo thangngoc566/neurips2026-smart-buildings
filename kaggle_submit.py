@@ -1,4 +1,4 @@
-"""File nộp bài chuẩn Kaggle v4.1/v4.2/v4.3 (tự đọc checkpoint & metadata): Spatio-Temporal Hybrid GNN-GRU."""
+"""File nộp bài chuẩn Kaggle v4.4 / v4.3b (Dual-Regime + Rào vật lý + Bộ định tuyến vùng rét)."""
 
 from collections import deque
 import math
@@ -42,17 +42,39 @@ def _setup_paths() -> Path:
 
 
 # ============================================================================
-# CHỌN CHECKPOINT ĐỂ NỘP (chỉ cần sửa 2 dòng này)
-#   "residual_gnn.pt"         -> bản tốt nhất qua cổng Validation an toàn (mặc định)
-#   "residual_gnn_latest.pt"  -> bản cuối phiên (vd. iter 405 của lần train v4.1)
-#   "residual_gnn_it0300.pt"  -> bản Validation ở một vòng cụ thể
-# SAFETY_GUARD: None = theo metadata checkpoint | True/False = ép bật/tắt rào an toàn vùng lạnh
+# CHỌN CHECKPOINT ĐỂ NỘP (chỉ cần sửa vài dòng cấu hình này)
+#   Cách 1 — 1 model v4.4 (tự tách Đầu Sưởi/Mát + Rào vật lý):
+#     CKPT_NAME = "residual_gnn.pt"
+#     COLD_CKPT_NAME = ""
+#   Cách 2 — Ghép 2 checkpoint từ phiên v4.3b hôm nay (khuyên dùng nếu nộp ngay):
+#     CKPT_NAME = "residual_gnn_it0210.pt"        # thắng 0.70x-0.99x từ ôn hòa tới nóng
+#     COLD_CKPT_NAME = "residual_gnn_it0060.pt"   # hoặc "TEAMV1" khi OAT trượt 24h < 2°C
+#     COLD_OAT_THRESHOLD_C = 2.0
+#     THERMO_GUARD = True                         # bật thêm rào vật lý khi nạp checkpoint cũ
+#   SAFETY_GUARD / THERMO_GUARD: None = đọc theo metadata checkpoint | True/False = ép bật/tắt
 # ============================================================================
 CKPT_NAME = os.getenv("SB_CKPT_NAME", "residual_gnn.pt")
+COLD_CKPT_NAME = os.getenv("SB_COLD_CKPT_NAME", "")
+COLD_OAT_THRESHOLD_C = float(os.getenv("SB_COLD_OAT_C", "2.0"))
 SAFETY_GUARD: bool | None = None
+THERMO_GUARD: bool | None = None
+
+
+def _opt_env_bool(env_key: str, default: bool | None) -> bool | None:
+    raw = os.getenv(env_key, "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    return default
 
 
 def _find_checkpoint(name: str = CKPT_NAME) -> Path | None:
+    if not name:
+        return None
+    direct = Path(name)
+    if direct.is_file():
+        return direct
     if Path("/kaggle/input").exists():
         matches = sorted(Path("/kaggle/input").rglob(name))
         if len(matches) > 1:
@@ -91,6 +113,13 @@ MAX_LOGIT_SHIFT = 6.5
 CRITIC_RAW_DIM = GLOBAL_DIM + AHU_DIM * 2 + ZONE_DIM * 2
 GUARD_LOGIT = 12.0
 GUARD_OAT_K = 278.0
+THERMO_OAT_COLD_K = 285.15
+_GLOBAL_OAT_IDX = 7
+_GLOBAL_HIGH_SP_IDX = 13
+_AHU_MAX_COLD_IDX = 16
+_AHU_MAX_HOT_IDX = 17
+_ZONE_COLD_IDX = 2
+_ZONE_HOT_IDX = 3
 
 
 def comfort_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc):
@@ -105,6 +134,49 @@ def comfort_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc):
 
 
 cold_safety_masks = comfort_safety_masks
+
+
+def heating_regime_masks(
+    ahu_feats: torch.Tensor,
+    zone_feats: torch.Tensor,
+    zone_to_ahu: torch.Tensor,
+    base_ahu_cont: torch.Tensor,
+    base_ahu_disc: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bản sao y hệt smart_buildings/ml/residual_gnn.py::heating_regime_masks."""
+    is_heat_ahu = ((base_ahu_disc > 0.5) & (base_ahu_cont[..., 0] > 0.85)) | (
+        (base_ahu_disc <= 0.5)
+        & (ahu_feats[..., _AHU_MAX_COLD_IDX] > ahu_feats[..., _AHU_MAX_HOT_IDX] + 1e-6)
+    )
+    parent_heat = is_heat_ahu[zone_to_ahu] if is_heat_ahu.ndim == 1 else is_heat_ahu[:, zone_to_ahu]
+    is_heat_zone = (zone_feats[..., _ZONE_COLD_IDX] > 1e-6) | (
+        parent_heat & (zone_feats[..., _ZONE_HOT_IDX] <= 1e-6)
+    )
+    return is_heat_ahu, is_heat_zone
+
+
+def thermo_continuous_masks(
+    global_feat: torch.Tensor,
+    ahu_feats: torch.Tensor,
+    base_ahu_cont: torch.Tensor,
+    base_ahu_disc: torch.Tensor,
+    is_heat_ahu: torch.Tensor,
+) -> torch.Tensor:
+    """Bản sao y hệt smart_buildings/ml/residual_gnn.py::thermo_continuous_masks."""
+    oat_k = global_feat[..., _GLOBAL_OAT_IDX] * 15.0 + 295.0
+    high_k = global_feat[..., _GLOBAL_HIGH_SP_IDX] * 5.0 + 295.0
+    oat_bad_oa = ((oat_k < THERMO_OAT_COLD_K) | (oat_k > high_k - 0.5)).unsqueeze(-1).expand_as(
+        base_ahu_disc
+    )
+    lock_temp = (
+        is_heat_ahu
+        & (base_ahu_disc > 0.5)
+        & (base_ahu_cont[..., 0] > 0.9)
+        & (ahu_feats[..., _AHU_MAX_HOT_IDX] <= 1e-6)
+    )
+    lock_press = torch.zeros_like(lock_temp)
+    lock_recirc = (base_ahu_disc > 0.5) & (base_ahu_cont[..., 2] > 0.9) & (is_heat_ahu | oat_bad_oa)
+    return torch.stack([lock_temp, lock_press, lock_recirc], dim=-1)
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -129,10 +201,14 @@ class ResidualHeteroGNN(nn.Module):
         hidden_dim: int = 96,
         safety_guard: bool = False,
         residual_scale: float = 1.0,
+        dual_regime: bool = False,
+        thermo_guard: bool = False,
     ):
         super().__init__()
         self.safety_guard = bool(safety_guard)
         self.residual_scale = float(residual_scale)
+        self.dual_regime = bool(dual_regime)
+        self.thermo_guard = bool(thermo_guard)
         self.hidden_dim = hidden_dim
 
         self.global_enc = nn.Sequential(
@@ -164,16 +240,22 @@ class ResidualHeteroGNN(nn.Module):
         self.ahu_cont_head = _mlp(hidden_dim, hidden_dim, 3)
         self.water_cont_head = _mlp(hidden_dim, hidden_dim, 2)
         self.zone_cont_head = _mlp(hidden_dim, hidden_dim, 2)
+        if self.dual_regime:
+            self.ahu_heat_head = _mlp(hidden_dim, hidden_dim, 3)
+            self.zone_heat_head = _mlp(hidden_dim, hidden_dim, 2)
         self.ahu_disc_head = _mlp(hidden_dim, hidden_dim, 1)
         self.water_disc_head = _mlp(hidden_dim, hidden_dim, 1)
 
-        for head in (
+        actor_heads = [
             self.ahu_cont_head,
             self.water_cont_head,
             self.zone_cont_head,
             self.ahu_disc_head,
             self.water_disc_head,
-        ):
+        ]
+        if self.dual_regime:
+            actor_heads.extend([self.ahu_heat_head, self.zone_heat_head])
+        for head in actor_heads:
             last_linear = head[-1]
             assert isinstance(last_linear, nn.Linear)
             nn.init.zeros_(last_linear.weight)
@@ -182,6 +264,9 @@ class ResidualHeteroGNN(nn.Module):
         self.ahu_log_std = nn.Parameter(torch.full((3,), -2.3))
         self.water_log_std = nn.Parameter(torch.full((2,), -2.3))
         self.zone_log_std = nn.Parameter(torch.full((2,), -2.3))
+        if self.dual_regime:
+            self.ahu_heat_log_std = nn.Parameter(torch.full((3,), -2.3))
+            self.zone_heat_log_std = nn.Parameter(torch.full((2,), -2.3))
 
         critic_in_dim = CRITIC_RAW_DIM + hidden_dim * 3
         self.value_head = nn.Sequential(
@@ -279,9 +364,28 @@ class ResidualHeteroGNN(nn.Module):
         g_for_z = h_g.unsqueeze(0).expand(n_zones, -1)
         h_z = h_z + self.zone_upd(torch.cat([h_z, parent_a, g_for_z], dim=-1))
 
-        ahu_raw_mean = self.ahu_cont_head(h_a)
+        is_heat_ahu, is_heat_zone = heating_regime_masks(
+            ahu_feats, zone_feats, zone_to_ahu, base_ahu_cont, base_ahu_disc
+        )
+        if self.dual_regime:
+            ahu_raw_mean = torch.where(
+                is_heat_ahu.unsqueeze(-1), self.ahu_heat_head(h_a), self.ahu_cont_head(h_a)
+            )
+            zone_raw_mean = torch.where(
+                is_heat_zone.unsqueeze(-1), self.zone_heat_head(h_z), self.zone_cont_head(h_z)
+            )
+        else:
+            ahu_raw_mean = self.ahu_cont_head(h_a)
+            zone_raw_mean = self.zone_cont_head(h_z)
         water_raw_mean = self.water_cont_head(h_g)
-        zone_raw_mean = self.zone_cont_head(h_z)
+
+        if self.thermo_guard:
+            guard_ahu_cont = thermo_continuous_masks(
+                global_feat, ahu_feats, base_ahu_cont, base_ahu_disc, is_heat_ahu
+            )
+            ahu_raw_mean = torch.where(guard_ahu_cont, torch.zeros_like(ahu_raw_mean), ahu_raw_mean)
+        else:
+            guard_ahu_cont = torch.zeros_like(ahu_raw_mean, dtype=torch.bool)
 
         ahu_cont_mean = apply_full_range_residual(
             base_ahu_cont, ahu_raw_mean, residual_scale=self.residual_scale
@@ -516,6 +620,10 @@ class BuildingGraphExtractor:
 
     def _safe_vec(self, obs: np.ndarray, idx_arr: np.ndarray, default: float = 0.0) -> np.ndarray:
         return np.where(idx_arr >= 0, obs[np.maximum(0, idx_arr)], default).astype(np.float32)
+
+    def reset_state(self) -> None:
+        self._prev_zone_temps = None
+        self._oat_history.clear()
 
     def decompose_base_action(self, base_act: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         cont = base_act["continuous_action"]
@@ -857,8 +965,62 @@ class TeamV1Core(PIDWaterResetPolicy):
         }
 
 
+def _load_v4_sub_model(
+    ckpt_path: Path | None,
+    safety_override: bool | None,
+    thermo_override: bool | None,
+) -> tuple[ResidualHeteroGNN, bool, bool, dict[str, Any]]:
+    meta_info: dict[str, Any] = {
+        "iter": "?",
+        "val_mae": None,
+        "ver": "?",
+        "dual_regime": False,
+    }
+    unlock_discrete = True
+    ckpt_guard = False
+    ckpt_thermo = False
+    ckpt_rs = 1.0
+
+    if ckpt_path is not None and ckpt_path.exists():
+        try:
+            state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            if isinstance(state, dict) and "model_state_dict" in state:
+                sd = state["model_state_dict"]
+                unlock_discrete = bool(state.get("unlock_discrete", True))
+                meta_info["iter"] = state.get("iter", "?")
+                meta_info["val_mae"] = state.get("val_mae", None)
+                meta_info["ver"] = state.get("version", "?")
+                ckpt_guard = bool(state.get("safety_guard", False))
+                ckpt_thermo = bool(state.get("thermo_guard", False))
+                ckpt_rs = float(state.get("residual_scale", 1.0))
+            else:
+                sd = state
+            is_dual = isinstance(sd, dict) and ("ahu_heat_head.0.weight" in sd)
+            meta_info["dual_regime"] = is_dual
+            model = ResidualHeteroGNN(
+                hidden_dim=96,
+                safety_guard=ckpt_guard if safety_override is None else bool(safety_override),
+                residual_scale=ckpt_rs,
+                dual_regime=is_dual,
+                thermo_guard=ckpt_thermo if thermo_override is None else bool(thermo_override),
+            )
+            model.load_state_dict(sd, strict=True)
+            model.eval()
+            return model, unlock_discrete, True, meta_info
+        except RuntimeError:
+            print(f"[SubmissionPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({ckpt_path.name}), fallback về TeamV1.")
+
+    fallback = ResidualHeteroGNN(
+        hidden_dim=96,
+        safety_guard=bool(safety_override) if safety_override is not None else False,
+        thermo_guard=bool(thermo_override) if thermo_override is not None else False,
+    )
+    fallback.eval()
+    return fallback, unlock_discrete, False, meta_info
+
+
 class SubmissionPolicy(Policy):
-    """Phiên bản nộp bài v4.1: Spatio-Temporal GNN + ReZero GRU 30 ngày + Hybrid Action 100%."""
+    """Phiên bản nộp bài v4.4: Spatio-Temporal GNN + Dual-Regime + Thermo Guard + Climate Router."""
 
     _logged_ckpt = False
 
@@ -866,60 +1028,77 @@ class SubmissionPolicy(Policy):
         super().__init__(building_meta_data, action_spec)
         self.base_policy = TeamV1Core(building_meta_data, action_spec)
         self.extractor = BuildingGraphExtractor(building_meta_data)
-        self.model = ResidualHeteroGNN(hidden_dim=96)
-        self.model.eval()
-        self.has_weights = False
-        self.unlock_discrete = True
 
-        loaded_iter: Any = "?"
-        loaded_mae: Any = None
-        loaded_ver: Any = "?"
-        ckpt_guard = False
-        ckpt_residual_scale = 1.0
+        ckpt_name = os.getenv("SB_CKPT_NAME", CKPT_NAME)
+        cold_name = os.getenv("SB_COLD_CKPT_NAME", COLD_CKPT_NAME).strip()
+        self.cold_oat_threshold_c = float(os.getenv("SB_COLD_OAT_C", str(COLD_OAT_THRESHOLD_C)))
+        eff_safety_ov = _opt_env_bool("SB_SAFETY_GUARD", SAFETY_GUARD)
+        eff_thermo_ov = _opt_env_bool("SB_THERMO_GUARD", THERMO_GUARD)
 
-        if CHECKPOINT_PATH is not None and CHECKPOINT_PATH.exists():
-            try:
-                state = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
-                if isinstance(state, dict) and "model_state_dict" in state:
-                    self.model.load_state_dict(state["model_state_dict"])
-                    self.unlock_discrete = bool(state.get("unlock_discrete", True))
-                    loaded_iter = state.get("iter", "?")
-                    loaded_mae = state.get("val_mae", None)
-                    loaded_ver = state.get("version", "?")
-                    ckpt_guard = bool(state.get("safety_guard", False))
-                    ckpt_residual_scale = float(state.get("residual_scale", 1.0))
-                else:
-                    self.model.load_state_dict(state)
-                self.has_weights = True
-            except RuntimeError:
-                print(f"[SubmissionPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({CHECKPOINT_PATH.name}), fallback về TeamV1.")
-                self.has_weights = False
+        ckpt_path = _find_checkpoint(ckpt_name)
+        self.model, self.unlock_discrete, self.has_weights, info = _load_v4_sub_model(
+            ckpt_path, eff_safety_ov, eff_thermo_ov
+        )
+        self.h_global, self.h_ahu = self.model.init_hidden(
+            self.extractor.n_ahu, device="cpu"
+        )
 
-        self.model.safety_guard = ckpt_guard if SAFETY_GUARD is None else bool(SAFETY_GUARD)
-        self.model.residual_scale = ckpt_residual_scale
+        self._oat_buf: deque[float] = deque(maxlen=288)
+        self.cold_mode = "none"
+        self.cold_model: ResidualHeteroGNN | None = None
+        self.cold_unlock_discrete = False
+        self.cold_h_global: torch.Tensor | None = None
+        self.cold_h_ahu: torch.Tensor | None = None
+        cold_route_desc = "none"
+
+        if cold_name.upper() == "TEAMV1":
+            self.cold_mode = "teamv1"
+            cold_route_desc = f"TEAMV1(<{self.cold_oat_threshold_c:g}C)"
+        elif cold_name:
+            cold_path = _find_checkpoint(cold_name)
+            c_m, c_u, c_ok, _ = _load_v4_sub_model(cold_path, eff_safety_ov, eff_thermo_ov)
+            if c_ok:
+                self.cold_mode = "model"
+                self.cold_model = c_m
+                self.cold_unlock_discrete = c_u
+                self.cold_h_global, self.cold_h_ahu = c_m.init_hidden(
+                    self.extractor.n_ahu, device="cpu"
+                )
+                cold_route_desc = f"{cold_path.name}(<{self.cold_oat_threshold_c:g}C)"
+            else:
+                self.cold_mode = "teamv1"
+                cold_route_desc = f"TEAMV1-fallback(missing:{cold_name},<{self.cold_oat_threshold_c:g}C)"
 
         if not SubmissionPolicy._logged_ckpt:
             SubmissionPolicy._logged_ckpt = True
             if self.has_weights:
+                loaded_mae = info["val_mae"]
                 mae_str = f"{float(loaded_mae):.5f}" if isinstance(loaded_mae, (int, float)) else "?"
                 print(
-                    f"[SubmissionPolicy v4.3] Loaded {CHECKPOINT_PATH} | ver={loaded_ver} | "
-                    f"iter={loaded_iter} | val_mae={mae_str} | unlock_discrete={self.unlock_discrete} | "
-                    f"safety_guard={self.model.safety_guard} | residual_scale={self.model.residual_scale:.2f} | "
-                    f"has_weights={self.has_weights}"
+                    f"[SubmissionPolicy v4.4] Loaded {ckpt_path} | ver={info['ver']} | iter={info['iter']} | "
+                    f"val_mae={mae_str} | dual_regime={info['dual_regime']} | safety_guard={self.model.safety_guard} | "
+                    f"thermo_guard={self.model.thermo_guard} | residual_scale={self.model.residual_scale:.2f} | "
+                    f"unlock_discrete={self.unlock_discrete} | cold_route={cold_route_desc} | has_weights={self.has_weights}"
                 )
-                if isinstance(loaded_iter, int) and loaded_iter == 0:
+                if isinstance(info["iter"], int) and info["iter"] == 0:
                     print("  [CANH BAO] Checkpoint dang o Iter 0 (chua co cap nhat nao vuot qua TeamV1)!")
             else:
                 print(
-                    f"[SubmissionPolicy v4.1] Chua nap duoc trong so tuong thich (path={CHECKPOINT_PATH}) "
+                    f"[SubmissionPolicy v4.4] Chua nap duoc trong so tuong thich (path={ckpt_path}) "
                     "-> dang chay thuan TeamV1 (has_weights=False)!"
                 )
 
-        # Bộ nhớ GRU tự động khởi tạo mới ở đầu mỗi kịch bản 30 ngày và giữ suốt 8,640 bước
+    def reset(self) -> None:
+        self.base_policy.reset()
+        self.extractor.reset_state()
+        self._oat_buf.clear()
         self.h_global, self.h_ahu = self.model.init_hidden(
             self.extractor.n_ahu, device="cpu"
         )
+        if self.cold_model is not None:
+            self.cold_h_global, self.cold_h_ahu = self.cold_model.init_hidden(
+                self.extractor.n_ahu, device="cpu"
+            )
 
     def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
         base_act = self.base_policy.get_action(obs)
@@ -929,32 +1108,74 @@ class SubmissionPolicy(Policy):
 
         base_parts = self.extractor.decompose_base_action(base_act)
         graph = self.extractor.extract(obs)
+        oat_c = float(graph["global_feat"][7]) * 15.0 + 295.0 - 273.15
+        self._oat_buf.append(oat_c)
+        use_cold = (
+            self.cold_mode != "none"
+            and (sum(self._oat_buf) / len(self._oat_buf)) < self.cold_oat_threshold_c
+        )
+
+        g_t = torch.from_numpy(graph["global_feat"])
+        a_t = torch.from_numpy(graph["ahu_feats"])
+        z_t = torch.from_numpy(graph["zone_feats"])
+        z2a_t = torch.from_numpy(graph["zone_to_ahu"])
+        ze_t = torch.from_numpy(graph["zone_edge_index"])
+        b_ahu_c = torch.from_numpy(base_parts["base_ahu_cont"])
+        b_wat_c = torch.from_numpy(base_parts["base_water_cont"])
+        b_zon_c = torch.from_numpy(base_parts["base_zone_cont"])
+        b_ahu_d = torch.from_numpy(base_parts["base_ahu_disc"])
+        b_hws_d = torch.tensor(base_parts["base_hws_disc"], dtype=torch.float32)
 
         with torch.no_grad():
             out = self.model(
-                global_feat=torch.from_numpy(graph["global_feat"]),
-                ahu_feats=torch.from_numpy(graph["ahu_feats"]),
-                zone_feats=torch.from_numpy(graph["zone_feats"]),
-                zone_to_ahu=torch.from_numpy(graph["zone_to_ahu"]),
-                zone_edge_index=torch.from_numpy(graph["zone_edge_index"]),
-                base_ahu_cont=torch.from_numpy(base_parts["base_ahu_cont"]),
-                base_water_cont=torch.from_numpy(base_parts["base_water_cont"]),
-                base_zone_cont=torch.from_numpy(base_parts["base_zone_cont"]),
-                base_ahu_disc=torch.from_numpy(base_parts["base_ahu_disc"]),
-                base_hws_disc=torch.tensor(base_parts["base_hws_disc"], dtype=torch.float32),
+                global_feat=g_t,
+                ahu_feats=a_t,
+                zone_feats=z_t,
+                zone_to_ahu=z2a_t,
+                zone_edge_index=ze_t,
+                base_ahu_cont=b_ahu_c,
+                base_water_cont=b_wat_c,
+                base_zone_cont=b_zon_c,
+                base_ahu_disc=b_ahu_d,
+                base_hws_disc=b_hws_d,
                 h_global_prev=self.h_global,
                 h_ahu_prev=self.h_ahu,
             )
             self.h_global = out["h_global_next"]
             self.h_ahu = out["h_ahu_next"]
 
-            ahu_cont = out["ahu_cont_mean"].clamp(-1.0, 1.0).numpy()
-            water_cont = out["water_cont_mean"].clamp(-1.0, 1.0).numpy()
-            zone_cont = out["zone_cont_mean"].clamp(-1.0, 1.0).numpy()
+            cold_out = None
+            if self.cold_model is not None:
+                cold_out = self.cold_model(
+                    global_feat=g_t,
+                    ahu_feats=a_t,
+                    zone_feats=z_t,
+                    zone_to_ahu=z2a_t,
+                    zone_edge_index=ze_t,
+                    base_ahu_cont=b_ahu_c,
+                    base_water_cont=b_wat_c,
+                    base_zone_cont=b_zon_c,
+                    base_ahu_disc=b_ahu_d,
+                    base_hws_disc=b_hws_d,
+                    h_global_prev=self.cold_h_global,
+                    h_ahu_prev=self.cold_h_ahu,
+                )
+                self.cold_h_global = cold_out["h_global_next"]
+                self.cold_h_ahu = cold_out["h_ahu_next"]
 
-            if self.unlock_discrete:
-                ahu_disc = (out["ahu_disc_logits"] > 0.0).to(torch.int32).numpy()
-                hws_disc = int((out["hws_disc_logit"] > 0.0).item())
+            if use_cold and self.cold_mode == "teamv1":
+                return base_act
+
+            active_out = cold_out if (use_cold and cold_out is not None) else out
+            active_unlock = self.cold_unlock_discrete if (use_cold and cold_out is not None) else self.unlock_discrete
+
+            ahu_cont = active_out["ahu_cont_mean"].clamp(-1.0, 1.0).numpy()
+            water_cont = active_out["water_cont_mean"].clamp(-1.0, 1.0).numpy()
+            zone_cont = active_out["zone_cont_mean"].clamp(-1.0, 1.0).numpy()
+
+            if active_unlock:
+                ahu_disc = (active_out["ahu_disc_logits"] > 0.0).to(torch.int32).numpy()
+                hws_disc = int((active_out["hws_disc_logit"] > 0.0).item())
             else:
                 ahu_disc = base_parts["base_ahu_disc"].astype(np.int32)
                 hws_disc = int(base_parts["base_hws_disc"])
@@ -999,7 +1220,7 @@ if __name__ == "__main__":
         os.environ["HEARTH_HOST_SMART_BUILDINGS_MAX_STEPS"] = "12"
         smoke_dir = _prepare_smoke_mount(DATA_ROOT)
         server.run(competition_data_folder=str(smoke_dir))
-        print("Kaggle v4.3 Commit Smoke Test OK -> Sẵn sàng bấm Submit!")
+        print("Kaggle v4.4 Commit Smoke Test OK -> Sẵn sàng bấm Submit!")
     else:
         from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
 
@@ -1011,13 +1232,22 @@ if __name__ == "__main__":
         obs, _ = env.reset()
         for _ in range(5):
             obs, _, _, _, _ = env.step(pol.get_action(obs))
+        pol.reset()
+        obs, _ = env.reset()
+        _ = pol.get_action(obs)
         print(
-            "Local v4.3 SubmissionPolicy check OK! has_weights =",
+            "Local v4.4 SubmissionPolicy check OK! has_weights =",
             pol.has_weights,
             "| unlock_discrete =",
             pol.unlock_discrete,
+            "| dual_regime =",
+            pol.model.dual_regime,
             "| safety_guard =",
             pol.model.safety_guard,
+            "| thermo_guard =",
+            pol.model.thermo_guard,
             "| residual_scale =",
             pol.model.residual_scale,
+            "| cold_mode =",
+            pol.cold_mode,
         )

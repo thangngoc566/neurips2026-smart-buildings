@@ -6,7 +6,8 @@ ngày (giống cách BTC chấm: 30 ngày), càng thấp càng tốt. Luôn ch�
 
 Ví dụ:
     python eval_test.py --ckpts checkpoints/residual_gnn.pt checkpoints/residual_gnn_latest.pt
-    python eval_test.py --ckpts a.pt --guard on --days 7 --workers 2      # thử nhanh / ép bật rào an toàn
+    python eval_test.py --ckpts a.pt --guard on --thermo-guard on --days 7 --workers 2
+    python eval_test.py --ckpts it0210.pt --cold-ckpt it0060.pt --thermo-guard on --workers 4
     python eval_test.py --ckpts a.pt --split val                           # chấm 30 ngày trên tập Validation
 """
 
@@ -23,8 +24,10 @@ from pathlib import Path
 import numpy as np
 
 
-def _run_job(job: tuple[str, str, str, int, str]) -> tuple[str, str, float, int, float]:
-    """job = (label, ckpt_path|'', scenario_dir, n_steps, guard) -> (label, scen_key, mae, steps, seconds)."""
+def _run_job(
+    job: tuple[str, str, str, int, str, str, str, float],
+) -> tuple[str, str, float, int, float]:
+    """job = (label, ckpt_path|'', scenario_dir, n_steps, guard, thermo, cold_ckpt, cold_oat_c)."""
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
     import torch
 
@@ -34,7 +37,7 @@ def _run_job(job: tuple[str, str, str, int, str]) -> tuple[str, str, float, int,
     from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
     from smart_buildings.ml.scenario_split import short_key
 
-    label, ckpt, scen, n_steps, guard = job
+    label, ckpt, scen, n_steps, guard, thermo, cold_ckpt, cold_oat_c = job
     t0 = time.time()
     scen_p = Path(scen)
     env = load_hybrid_environment(scen_p / "config.gin")
@@ -42,7 +45,17 @@ def _run_job(job: tuple[str, str, str, int, str]) -> tuple[str, str, float, int,
     meta = create_building_meta_data(env, scen_p)
     if ckpt:
         g = None if guard == "ckpt" else (guard == "on")
-        policy = TeamGNNPolicy(meta, env.action_spec(), checkpoint_path=ckpt, safety_guard=g)
+        tg = None if thermo == "ckpt" else (thermo == "on")
+        cold_arg = cold_ckpt.strip() if cold_ckpt.strip() else None
+        policy = TeamGNNPolicy(
+            meta,
+            env.action_spec(),
+            checkpoint_path=ckpt,
+            safety_guard=g,
+            thermo_guard=tg,
+            cold_checkpoint_path=cold_arg,
+            cold_oat_threshold_c=cold_oat_c,
+        )
         if not policy.has_weights:
             raise RuntimeError(f"Không nạp được checkpoint {ckpt}")
     else:
@@ -74,7 +87,13 @@ def main() -> None:
     ap.add_argument("--days", type=float, default=30.0)
     ap.add_argument("--workers", type=int, default=4, help="Số tiến trình CPU (máy 8 GB RAM: dùng 2)")
     ap.add_argument("--guard", choices=["ckpt", "on", "off"], default="ckpt",
-                    help="Rào an toàn vùng lạnh: theo metadata checkpoint / ép bật / ép tắt")
+                    help="Rào an toàn 2 chiều Bật/Tắt: theo metadata checkpoint / ép bật / ép tắt")
+    ap.add_argument("--thermo-guard", choices=["ckpt", "on", "off"], default="ckpt",
+                    help="Rào vật lý Continuous (SAT sưởi & gió tươi): theo checkpoint / ép bật / ép tắt")
+    ap.add_argument("--cold-ckpt", type=str, default="",
+                    help="Checkpoint vùng rét (hoặc 'TEAMV1') dùng chung cho router thời tiết khi OAT < --cold-oat-c")
+    ap.add_argument("--cold-oat-c", type=float, default=2.0,
+                    help="Ngưỡng OAT trung bình trượt 24h (°C) để chuyển sang --cold-ckpt")
     ap.add_argument("--out", type=Path, default=Path("checkpoints/test_results.csv"))
     args = ap.parse_args()
 
@@ -92,9 +111,16 @@ def main() -> None:
         labels = ["TeamV1"] + [f"{c.parent.name}/{c.name}" for c in args.ckpts]
     paths = [""] + [str(c) for c in args.ckpts]
     # Kịch bản lạnh/tòa nhà lớn chạy trước để không bị dồn cuối
-    jobs = [(lab, pth, s.as_posix(), n_steps, args.guard) for s in scens for lab, pth in zip(labels, paths)]
-    print(f"Chấm {len(scens)} kịch bản x {len(labels)} policy x {args.days:g} ngày = {len(jobs)} job trên {args.workers} CPU "
-          f"(guard={args.guard})", flush=True)
+    jobs = [
+        (lab, pth, s.as_posix(), n_steps, args.guard, args.thermo_guard, args.cold_ckpt, args.cold_oat_c)
+        for s in scens
+        for lab, pth in zip(labels, paths)
+    ]
+    print(
+        f"Chấm {len(scens)} kịch bản x {len(labels)} policy x {args.days:g} ngày = {len(jobs)} job trên {args.workers} CPU "
+        f"(guard={args.guard}, thermo={args.thermo_guard}, cold={args.cold_ckpt or 'none'}<{args.cold_oat_c:g}C)",
+        flush=True,
+    )
 
     res: dict[tuple[str, str], float] = {}
     t0 = time.time()

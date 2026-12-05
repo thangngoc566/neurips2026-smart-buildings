@@ -1,4 +1,36 @@
-# PPO v4.3b / v4.2 — hướng dẫn train / test / chẩn đoán / nộp trên Kaggle
+# PPO v4.4 / v4.3b / v4.2 — hướng dẫn train / test / chẩn đoán / nộp trên Kaggle
+
+## v4.4 giải quyết triệt để vấn đề gì?
+Log 11h của v4.3b và phân tích từng actuator trên [eval_diagnostic.py](eval_diagnostic.py) chỉ ra 2 nguyên nhân gốc rễ tạo hiệu ứng "bập bênh Lạnh ↔ Nóng":
+- **Thiên lệch Continuous theo chiều làm mát đè chế độ Sưởi (`dRecirc ≈ -0.41..-0.44`, `dSAT ≈ -0.21..-0.24`):** Trong 60 kịch bản Train chỉ có **8/60 (13.3%)** dưới `0°C` và ~**80%** kịch bản là làm mát/ôn hòa, nên đầu ra `ahu_cont_head` dùng chung học thói quen "giảm nhiệt gió cấp + mở gió tươi (`recirc < 1`)" cho mọi nơi. Khi gặp `-21°C` ở Fairbanks, mở 20–45% gió tươi hút khí Bắc Cực vào AHU khiến tải gas sưởi tăng vọt (làm `v4_iter220` tệ hơn `TeamV1` `1.25x–1.47x` ở Fairbanks dù thắng sâu `0.58x–0.72x` ở Phoenix/Singapore).
+- **v4.4 khắc phục ở 4 điểm đồng bộ (`--dual-regime`, `--thermo-guard`, cân bằng lượt Freeze, sàn `log_std=-2.8`):**
+  1. **Dual-Regime Physics Experts (`--dual-regime`, mặc định bật):** Tách riêng đầu Sưởi (`ahu_heat_head`, `zone_heat_head`, kèm `ahu_heat_log_std`, `zone_heat_log_std`) và đầu Làm mát (`ahu_cont_head`, `zone_cont_head`), rẽ nhánh theo trạng thái vật lý AHU/Zone tại từng bước — vùng nóng không bao giờ ghi đè trọng số vùng rét. Tương thích 100% khi nạp lại checkpoint v4.1–v4.3b (`dual_regime=False` tự động).
+  2. **Thermodynamic Continuous Guard (`--thermo-guard`, mặc định bật):** Tự động khóa không cho giảm `SAT` khi AHU đang ở nhánh Sưởi đầy tải và không cho mở gió tươi (`recirc`) khi trời ngoài quá lạnh (`< 12°C`) hoặc nóng hơn setpoint (`OAT > high_k - 0.5K`), trong khi vẫn thả tự do giảm áp suất quạt & chỉnh van VAV; đồng thời mask đúng các kênh bị khóa khỏi `log_prob` / `entropy` PPO.
+  3. **Phân bổ ~25% tải Lạnh sâu (`< 5°C`) vào mọi batch 4 Worker + giữ khám phá cuối phiên (`min_log_std = -2.8`):** Đảm bảo chuyên gia Sưởi luôn nhận đủ gradient sạch từ ngày rét tới cuối 11h.
+  4. **Bộ định tuyến theo khí hậu (Climate-Aware Regime Router) trong `TeamGNNPolicy`, `kaggle_submit.py`, `eval_test.py`, `eval_diagnostic.py`:** Chuyển mượt giữa checkpoint ôn hòa/nóng và checkpoint vùng rét (hoặc `TEAMV1`) theo nhiệt độ ngoài trời trung bình trượt 24h (nhân quả, ngưỡng mặc định `< 2°C`), giữ nguyên trạng thái GRU liên tục ở cả 2 mô hình.
+
+**Nộp NGAY từ Output phiên v4.3b hôm nay bằng Climate Router (không cần đợi train lại):**
+Trong `kaggle_submit.py`:
+```python
+CKPT_NAME = "residual_gnn_it0210.pt"       # thắng 0.70x-0.99x trên cả 8 kịch bản ôn hòa-nóng
+COLD_CKPT_NAME = "residual_gnn_it0060.pt"  # hoặc "TEAMV1" khi OAT trượt 24h < 2°C
+COLD_OAT_THRESHOLD_C = 2.0
+THERMO_GUARD = True                        # khóa hút gió lạnh khi nạp checkpoint v4.3b
+```
+Kiểm tra trước trên 12 kịch bản Test ẩn (30 ngày, 4 CPU Kaggle):
+```bash
+python eval_test.py --workers 4 --days 30 --guard on --thermo-guard on \
+    --cold-ckpt /kaggle/input/<output-v43b>/residual_gnn_it0060.pt \
+    --ckpts /kaggle/input/<output-v43b>/residual_gnn_it0210.pt
+```
+
+**Lệnh train phiên mới v4.4 trên Kaggle GPU (nhánh `ngot`):**
+```bash
+# Chuẩn v4.4 (Dual-Regime Experts + Thermo Guard + Freeze-Balanced + EMA 0.95 + Per-worker Adv Norm):
+python train_ppo.py --num-workers 4 --max-hours 11.0 --eval-every 15 --save-path /kaggle/working/residual_gnn.pt
+```
+
+---
 
 ## v4.3b & v4.3 nâng cấp gì thêm trên nền v4.2 (`ngot`)?
 - **Sửa bug nghiêm trọng trong `scenario_split.py`:** chuyển vòng lặp tạo `test_pairs` vào đúng nhánh `if use_generated:` để `eval_test.py` chạy được đủ 12 kịch bản held-out (và `--no-generated` không lỗi).

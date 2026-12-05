@@ -91,40 +91,70 @@ def _interleave_temp_bucket(dirs: list[Path], rng: random.Random) -> list[str]:
 def partition_scenarios_balanced(
     all_dirs: list[Path], num_workers: int, seed: int = 42
 ) -> list[list[str]]:
-    """Chia kịch bản theo nhiệt độ 30 ngày thật sao cho mọi lượt Worker đều trộn Lạnh (<15C) + Nóng (>=25C) + Ôn hòa."""
+    """Chia kịch bản cân bằng Lạnh sâu (<5C ~25%) + Nóng (>=25C) + Ôn hòa (5..25C) qua mọi lượt Worker."""
     rng = random.Random(seed)
-    grouped: dict[str, list[Path]] = {"cold": [], "hot": [], "mild": []}
+    grouped: dict[str, list[Path]] = {"freeze": [], "hot": [], "moderate": []}
     for d in all_dirs:
-        grouped[climate_bucket(d)].append(d)
+        t_c = weather_mean_temp_c(d.name)
+        if t_c < 5.0:
+            grouped["freeze"].append(d)
+        elif t_c >= 25.0:
+            grouped["hot"].append(d)
+        else:
+            grouped["moderate"].append(d)
 
     ordered: dict[str, list[str]] = {
         b: _interleave_temp_bucket(lst, rng) for b, lst in grouped.items()
     }
-    pos: dict[str, int] = {b: 0 for b in ordered}
-
     queues: list[list[str]] = [[] for _ in range(num_workers)]
-    total = sum(len(v) for v in ordered.values())
-    done = 0
+    freeze = ordered["freeze"]
+    hot = ordered["hot"]
+    moderate = ordered["moderate"]
+
+    if num_workers <= 1:
+        pos_f = pos_h = pos_m = 0
+        while pos_f < len(freeze) or pos_h < len(hot) or pos_m < len(moderate):
+            if pos_f < len(freeze):
+                queues[0].append(freeze[pos_f])
+                pos_f += 1
+            if pos_h < len(hot):
+                queues[0].append(hot[pos_h])
+                pos_h += 1
+            if pos_m < len(moderate):
+                queues[0].append(moderate[pos_m])
+                pos_m += 1
+        return queues
+
+    pos_f = pos_h = pos_m = 0
     slot = 0
 
-    while done < total:
-        slot_items: list[str] = []
-        # Bảo đảm mỗi slot có tối thiểu 1 kịch bản mỗi nhóm còn hàng (Lạnh -> Nóng -> Ôn hòa)
-        for b in ("cold", "hot", "mild"):
-            if len(slot_items) < num_workers and pos[b] < len(ordered[b]):
-                slot_items.append(ordered[b][pos[b]])
-                pos[b] += 1
-                done += 1
+    def _rem_nf() -> int:
+        return max(0, len(hot) - pos_h) + max(0, len(moderate) - pos_m)
 
-        # Các ghế còn lại trong slot lấy từ nhóm còn nhiều nhất để cân bằng tỷ lệ tới cuối danh sách
-        while len(slot_items) < num_workers and done < total:
-            rem_buckets = [b for b in ("cold", "hot", "mild") if pos[b] < len(ordered[b])]
-            if not rem_buckets:
+    while _rem_nf() > 0 or pos_f < len(freeze):
+        slot_items: list[str] = []
+        if freeze and (pos_f < len(freeze) or (_rem_nf() > 0 and (num_workers >= 3 or slot % 2 == 0))):
+            slot_items.append(freeze[pos_f % len(freeze)])
+            pos_f += 1
+
+        if len(slot_items) < num_workers and hot and (pos_h < len(hot) or _rem_nf() > 0):
+            slot_items.append(hot[pos_h % len(hot)])
+            pos_h += 1
+
+        while len(slot_items) < num_workers:
+            rem_h = max(0, len(hot) - pos_h)
+            rem_m = max(0, len(moderate) - pos_m)
+            if rem_m > 0 and rem_m >= rem_h:
+                slot_items.append(moderate[pos_m])
+                pos_m += 1
+            elif rem_h > 0:
+                slot_items.append(hot[pos_h])
+                pos_h += 1
+            elif pos_f < len(freeze):
+                slot_items.append(freeze[pos_f])
+                pos_f += 1
+            else:
                 break
-            best_b = max(rem_buckets, key=lambda b: len(ordered[b]) - pos[b])
-            slot_items.append(ordered[best_b][pos[best_b]])
-            pos[best_b] += 1
-            done += 1
 
         if not slot_items:
             break
@@ -135,6 +165,26 @@ def partition_scenarios_balanced(
         slot += 1
 
     return queues
+
+
+def _active_cont_stds(
+    model: ResidualHeteroGNN,
+    is_heat_ahu: torch.Tensor,
+    is_heat_zone: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lấy exploration std tương ứng chế độ Sưởi/Làm mát với sàn -2.8 tránh sụt khám phá về cuối phiên."""
+    std_water = torch.exp(model.water_log_std.clamp(-2.8, -1.0))
+    std_ahu_cool = torch.exp(model.ahu_log_std.clamp(-2.8, -1.0))
+    std_zone_cool = torch.exp(model.zone_log_std.clamp(-2.8, -1.0))
+    if model.dual_regime:
+        std_ahu_heat = torch.exp(model.ahu_heat_log_std.clamp(-2.8, -1.0))
+        std_zone_heat = torch.exp(model.zone_heat_log_std.clamp(-2.8, -1.0))
+        std_ahu = torch.where(is_heat_ahu.unsqueeze(-1), std_ahu_heat, std_ahu_cool)
+        std_zone = torch.where(is_heat_zone.unsqueeze(-1), std_zone_heat, std_zone_cool)
+    else:
+        std_ahu = std_ahu_cool.expand(*is_heat_ahu.shape, 3)
+        std_zone = std_zone_cool.expand(*is_heat_zone.shape, 2)
+    return std_ahu, std_water, std_zone
 
 
 def evaluate_hybrid_log_prob(
@@ -148,10 +198,10 @@ def evaluate_hybrid_log_prob(
     zone_to_ahu: torch.Tensor,
     unlock_discrete: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tính log_prob & entropy chuẩn hóa trong không gian residual (mask AHU tắt & rào an toàn)."""
-    std_ahu = torch.exp(model.ahu_log_std.clamp(-3.5, -1.0))
-    std_water = torch.exp(model.water_log_std.clamp(-3.5, -1.0))
-    std_zone = torch.exp(model.zone_log_std.clamp(-3.5, -1.0))
+    """Tính log_prob & entropy chuẩn hóa trong không gian residual (mask AHU tắt & rào vật lý/công tắc)."""
+    std_ahu, std_water, std_zone = _active_cont_stds(
+        model, out["is_heat_ahu"], out["is_heat_zone"]
+    )
 
     dist_ahu = Normal(out["ahu_raw_mean"], std_ahu)
     dist_water = Normal(out["water_raw_mean"], std_water)
@@ -159,6 +209,7 @@ def evaluate_hybrid_log_prob(
 
     ahu_on_mask = act_ahu_disc > 0.5
     zone_ahu_on = ahu_on_mask[zone_to_ahu]
+    free_ahu_cont = ahu_on_mask.unsqueeze(-1) & (~out["guard_ahu_cont"])
     hws_on = bool(act_hws_disc.item() > 0.5)
 
     lp_parts: list[torch.Tensor] = []
@@ -168,9 +219,9 @@ def evaluate_hybrid_log_prob(
         lp_parts.append(dist_zone.log_prob(act_zone_raw)[zone_ahu_on, 0].mean())
         ent_parts.append(dist_zone.entropy()[zone_ahu_on, 0].mean())
 
-    if ahu_on_mask.any():
-        lp_parts.append(dist_ahu.log_prob(act_ahu_raw)[ahu_on_mask].mean())
-        ent_parts.append(dist_ahu.entropy()[ahu_on_mask].mean())
+    if free_ahu_cont.any():
+        lp_parts.append(dist_ahu.log_prob(act_ahu_raw)[free_ahu_cont].mean())
+        ent_parts.append(dist_ahu.entropy()[free_ahu_cont].mean())
 
     if hws_on:
         lp_parts.append(dist_water.log_prob(act_water_raw).mean())
@@ -250,6 +301,8 @@ def _worker_process_loop(
     safety_guard: bool = True,
     residual_scale: float = 1.0,
     preroll_steps: int = 0,
+    dual_regime: bool = False,
+    thermo_guard: bool = False,
 ) -> None:
     """Tiến trình Worker độc lập trên 1 nhân CPU: chạy nối tiếp trọn 8,640 bước mỗi kịch bản."""
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
@@ -262,6 +315,8 @@ def _worker_process_loop(
         hidden_dim=hidden_dim,
         safety_guard=safety_guard,
         residual_scale=residual_scale,
+        dual_regime=dual_regime,
+        thermo_guard=thermo_guard,
     )
     model.eval()
 
@@ -295,10 +350,6 @@ def _worker_process_loop(
                 _, state_dict, num_steps, unlock_discrete = cmd
                 model.load_state_dict(state_dict)
                 model.eval()
-
-                std_ahu = torch.exp(model.ahu_log_std.detach().clamp(-3.5, -1.0))
-                std_water = torch.exp(model.water_log_std.detach().clamp(-3.5, -1.0))
-                std_zone = torch.exp(model.zone_log_std.detach().clamp(-3.5, -1.0))
 
                 ep = get_or_advance_episode(force_next=False)
                 traj: list[dict[str, Any]] = []
@@ -336,8 +387,14 @@ def _worker_process_loop(
                         ep.h_global = out["h_global_next"]
                         ep.h_ahu = out["h_ahu_next"]
 
+                        std_ahu, std_water, std_zone = _active_cont_stds(
+                            model, out["is_heat_ahu"], out["is_heat_zone"]
+                        )
                         # Lấy mẫu Gaussian đối xứng trong không gian residual tự do quanh 0
                         act_ahu_raw = out["ahu_raw_mean"] + std_ahu * torch.randn_like(out["ahu_raw_mean"])
+                        act_ahu_raw = torch.where(
+                            out["guard_ahu_cont"], torch.zeros_like(act_ahu_raw), act_ahu_raw
+                        )
                         act_wat_raw = out["water_raw_mean"] + std_water * torch.randn_like(out["water_raw_mean"])
                         act_zon_raw = out["zone_raw_mean"] + std_zone * torch.randn_like(out["zone_raw_mean"])
 
@@ -546,6 +603,8 @@ class ParallelEnvPool:
         safety_guard: bool = True,
         residual_scale: float = 1.0,
         stagger_steps: int = 0,
+        dual_regime: bool = False,
+        thermo_guard: bool = False,
     ):
         ctx = mp.get_context("spawn")
         self.num_workers = len(worker_queues)
@@ -559,6 +618,7 @@ class ParallelEnvPool:
                 args=(
                     w_id, child_conn, w_queue, hidden_dim, gamma, gae_lambda, seed,
                     safety_guard, residual_scale, w_id * stagger_steps,
+                    dual_regime, thermo_guard,
                 ),
                 daemon=True,
             )
@@ -637,10 +697,10 @@ def evaluate_hybrid_log_prob_sequence(
     zone_to_ahu: torch.Tensor,
     unlock_discrete: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tính đồng loạt vector log_prob (T,) & entropy (T,) trong không gian residual (mask AHU tắt & rào an toàn)."""
-    std_ahu = torch.exp(model.ahu_log_std.clamp(-3.5, -1.0))
-    std_water = torch.exp(model.water_log_std.clamp(-3.5, -1.0))
-    std_zone = torch.exp(model.zone_log_std.clamp(-3.5, -1.0))
+    """Tính đồng loạt vector log_prob (T,) & entropy (T,) trong không gian residual (mask AHU tắt & rào vật lý/công tắc)."""
+    std_ahu, std_water, std_zone = _active_cont_stds(
+        model, out["is_heat_ahu"], out["is_heat_zone"]
+    )
 
     dist_ahu = Normal(out["ahu_raw_mean"], std_ahu)
     dist_water = Normal(out["water_raw_mean"], std_water)
@@ -662,15 +722,16 @@ def evaluate_hybrid_log_prob_sequence(
     ent_sum = has_za * za_ent
     num_parts = has_za.clone()
 
-    ahu_on_f = ahu_on_mask.to(dtype)
-    ahu_on_cnt = ahu_on_f.sum(dim=-1)
-    has_ahu = (ahu_on_cnt > 0.5).to(dtype)
+    free_ahu_cont = ahu_on_mask.unsqueeze(-1) & (~out["guard_ahu_cont"])  # (T, K, 3)
+    fa_f = free_ahu_cont.to(dtype)
+    fa_cnt = fa_f.sum(dim=(-2, -1))
+    has_fa = (fa_cnt > 0.5).to(dtype)
 
-    ahu_lp_per_k = dist_ahu.log_prob(act_ahu_raw_seq).mean(dim=-1)
-    ahu_ent_per_k = dist_ahu.entropy().mean(dim=-1)
-    lp_sum = lp_sum + has_ahu * (ahu_lp_per_k * ahu_on_f).sum(dim=-1) / ahu_on_cnt.clamp(min=1.0)
-    ent_sum = ent_sum + has_ahu * (ahu_ent_per_k * ahu_on_f).sum(dim=-1) / ahu_on_cnt.clamp(min=1.0)
-    num_parts = num_parts + has_ahu
+    ahu_lp_sum = (dist_ahu.log_prob(act_ahu_raw_seq) * fa_f).sum(dim=(-2, -1))
+    ahu_ent_sum = (dist_ahu.entropy() * fa_f).sum(dim=(-2, -1))
+    lp_sum = lp_sum + has_fa * ahu_lp_sum / fa_cnt.clamp(min=1.0)
+    ent_sum = ent_sum + has_fa * ahu_ent_sum / fa_cnt.clamp(min=1.0)
+    num_parts = num_parts + has_fa
 
     hws_on_f = (act_hws_disc_seq > 0.5).to(dtype)
     w_lp = dist_water.log_prob(act_water_raw_seq).mean(dim=-1)
@@ -992,7 +1053,7 @@ def _save_ckpt(path: Path, payload: dict[str, Any]) -> None:
 def main() -> None:
     wall_start = time.time()
     parser = argparse.ArgumentParser(
-        description="Train Spatio-Temporal Hybrid GNN-GRU v4.3b with 4-Worker Parallel PPO"
+        description="Train Spatio-Temporal Hybrid GNN-GRU v4.4 with 4-Worker Parallel PPO"
     )
     parser.add_argument(
         "--epochs",
@@ -1040,6 +1101,14 @@ def main() -> None:
     parser.add_argument(
         "--safety-guard", action=argparse.BooleanOptionalAction, default=True,
         help="Rào an toàn 2 chiều: giữ AHU/HWS khi TeamV1 đang bảo vệ Comfort vùng lạnh hoặc vùng nóng",
+    )
+    parser.add_argument(
+        "--dual-regime", action=argparse.BooleanOptionalAction, default=True,
+        help="Tách riêng đầu Continuous Sưởi (Heating) và Làm mát (Cooling) triệt tiêu bập bênh Lạnh/Nóng (v4.4)",
+    )
+    parser.add_argument(
+        "--thermo-guard", action=argparse.BooleanOptionalAction, default=True,
+        help="Rào vật lý Continuous: chặn hút gió âm độ/quá nóng và chặn làm lạnh ngược khi AHU đang sưởi (v4.4)",
     )
     parser.add_argument("--eval-every", type=int, default=20, help="Chu kỳ chấm Validation (vòng)")
     parser.add_argument("--val-warmup-steps", type=int, default=288, help="Bước khởi động không chấm (Chủ nhật)")
@@ -1095,9 +1164,6 @@ def main() -> None:
     iters_per_full_epoch = math.ceil((len(train_dirs) * 8640) / steps_per_iter)
     total_iters = args.iters if args.iters is not None else max(1, int(round(args.epochs * iters_per_full_epoch)))
 
-    model = ResidualHeteroGNN(hidden_dim=args.hidden_dim, safety_guard=args.safety_guard).to(device)
-    optimizer = build_optimizer(model, lr=args.lr, weight_decay=1e-4)
-
     args.save_path.parent.mkdir(parents=True, exist_ok=True)
     latest_path = args.save_path.with_name(args.save_path.stem + "_latest.pt")
     history_csv = args.save_path.with_name("val_history.csv")
@@ -1109,11 +1175,39 @@ def main() -> None:
     loaded_ema_sd: dict[str, torch.Tensor] | None = None
     ema_step = 0
     best_score = math.inf
+    dual_regime = bool(args.dual_regime)
+    thermo_guard = bool(args.thermo_guard)
 
     train_ckpt_f, best_ckpt_f = _resolve_resume_files(args.resume_from, args.save_path)
+    preloaded_ckpt: Any = None
     if train_ckpt_f is not None:
         try:
-            ckpt = torch.load(train_ckpt_f, map_location=device, weights_only=True)
+            preloaded_ckpt = torch.load(train_ckpt_f, map_location=device, weights_only=True)
+            sd_peek = (
+                preloaded_ckpt["model_state_dict"]
+                if isinstance(preloaded_ckpt, dict) and "model_state_dict" in preloaded_ckpt
+                else preloaded_ckpt
+            )
+            has_dual_heads = isinstance(sd_peek, dict) and "ahu_heat_head.0.weight" in sd_peek
+            if has_dual_heads != dual_regime:
+                print(
+                    f"Lưu ý: tự khớp kiến trúc checkpoint ({train_ckpt_f.name}) -> dual_regime={has_dual_heads}."
+                )
+            dual_regime = has_dual_heads
+        except Exception:
+            preloaded_ckpt = None
+
+    model = ResidualHeteroGNN(
+        hidden_dim=args.hidden_dim,
+        safety_guard=args.safety_guard,
+        dual_regime=dual_regime,
+        thermo_guard=thermo_guard,
+    ).to(device)
+    optimizer = build_optimizer(model, lr=args.lr, weight_decay=1e-4)
+
+    if train_ckpt_f is not None and preloaded_ckpt is not None:
+        try:
+            ckpt = preloaded_ckpt
             sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
             model.load_state_dict(sd, strict=True)
             if isinstance(ckpt, dict):
@@ -1151,7 +1245,7 @@ def main() -> None:
                 else:
                     print(f"Đã nạp trọng số khởi tạo từ: {train_ckpt_f}")
         except RuntimeError:
-            print("Checkpoint cũ khác kiến trúc -> Khởi tạo mới kiến trúc v4.3b!")
+            print("Checkpoint cũ khác kiến trúc -> Khởi tạo mới kiến trúc v4.4!")
 
     ema_sd: dict[str, torch.Tensor] | None = (
         loaded_ema_sd if loaded_ema_sd is not None else (_clone_cpu_state_dict(model.state_dict()) if use_ema else None)
@@ -1166,8 +1260,8 @@ def main() -> None:
     model.residual_scale = residual_scale
 
     val_protocol = (
-        f"v4.3|{','.join(short_key(d) for d in val_dirs)}|w{args.val_warmup_steps}|s{args.val_steps}"
-        f"|rs{residual_scale:.2f}|g{int(args.safety_guard)}"
+        f"v4.4|{','.join(short_key(d) for d in val_dirs)}|w{args.val_warmup_steps}|s{args.val_steps}"
+        f"|rs{residual_scale:.2f}|g{int(args.safety_guard)}|dr{int(dual_regime)}|tg{int(thermo_guard)}"
     )
 
     # Kỷ lục cũ chỉ được giữ nếu chấm theo CÙNG giao thức Validation (cùng kịch bản, cùng số bước, cùng residual_scale)
@@ -1199,8 +1293,9 @@ def main() -> None:
         print("Lưu ý: --discrete-warmup-frac >= 1.0 -> ép khóa công tắc Bật/Tắt theo TeamV1 (chỉ tối ưu Continuous).")
 
     print(
-        f"=== Huấn luyện v4.3b | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
-        f"| Guard: {args.safety_guard} | rs={residual_scale:.2f} | seq_len={args.seq_len} "
+        f"=== Huấn luyện v4.4 | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
+        f"| Guard: {args.safety_guard} | dual_regime={dual_regime} | thermo_guard={thermo_guard} "
+        f"| rs={residual_scale:.2f} | seq_len={args.seq_len} "
         f"| gamma={args.gamma:g} v_clip={v_clip:g} kl={args.target_kl:g} ema={args.ema_decay:g} ==="
     )
     print(
@@ -1219,6 +1314,8 @@ def main() -> None:
         safety_guard=args.safety_guard,
         residual_scale=residual_scale,
         stagger_steps=stagger_steps,
+        dual_regime=dual_regime,
+        thermo_guard=thermo_guard,
     )
 
     def progress_of(it_done: int) -> float:
@@ -1305,11 +1402,13 @@ def main() -> None:
                 "iter": global_it,
                 "unlock_discrete": unlock_disc,
                 "safety_guard": bool(args.safety_guard),
+                "dual_regime": bool(dual_regime),
+                "thermo_guard": bool(thermo_guard),
                 "residual_scale": float(residual_scale),
                 "gamma": float(args.gamma),
                 "ema_decay": float(args.ema_decay),
                 "ema_step": int(ema_step),
-                "version": "4.3b",
+                "version": "4.4",
             }
 
             should_eval = args.eval_every > 0 and (

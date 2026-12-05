@@ -340,8 +340,45 @@ class _V2GraphExtractor:
 # ---------------------------------------------------------------------------
 # Worker đánh giá từng (policy, scenario) với đầy đủ phân rã & thống kê hành động
 # ---------------------------------------------------------------------------
+def _load_v4_diag_model(
+    ckpt_path: str,
+    guard_mode: str,
+    thermo_mode: str,
+    rs_override: float | None,
+) -> tuple[Any, bool, Any]:
+    from smart_buildings.ml.residual_gnn import ResidualHeteroGNN
+
+    raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if isinstance(raw, dict) and "model_state_dict" in raw:
+        sd = raw["model_state_dict"]
+        ckpt_unlock = bool(raw.get("unlock_discrete", True))
+        ckpt_guard = bool(raw.get("safety_guard", False))
+        ckpt_thermo = bool(raw.get("thermo_guard", False))
+        ckpt_rs = float(raw.get("residual_scale", 1.0))
+    else:
+        sd = raw
+        ckpt_unlock = True
+        ckpt_guard = False
+        ckpt_thermo = False
+        ckpt_rs = 1.0
+    is_dual = isinstance(sd, dict) and "ahu_heat_head.0.weight" in sd
+    eff_guard = ckpt_guard if guard_mode == "ckpt" else (guard_mode == "on")
+    eff_thermo = ckpt_thermo if thermo_mode == "ckpt" else (thermo_mode == "on")
+    eff_rs = ckpt_rs if rs_override is None else float(rs_override)
+    model = ResidualHeteroGNN(
+        hidden_dim=96,
+        safety_guard=eff_guard,
+        residual_scale=eff_rs,
+        dual_regime=is_dual,
+        thermo_guard=eff_thermo,
+    )
+    model.load_state_dict(sd, strict=True)
+    model.eval()
+    return model, ckpt_unlock, raw
+
+
 def _run_diag_job(
-    job: tuple[str, str, str, str, int, int, str, str, float | None, str, float],
+    job: tuple[str, str, str, str, int, int, str, str, str, float | None, str, float, str],
 ) -> dict[str, Any]:
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
     torch.set_num_threads(1)
@@ -350,7 +387,6 @@ def _run_diag_job(
     from smart_buildings.baselines.team_v1 import TeamV1Policy
     from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
     from smart_buildings.ml.feature_extractor import BuildingGraphExtractor
-    from smart_buildings.ml.residual_gnn import ResidualHeteroGNN
     from smart_buildings.ml.scenario_split import short_key
 
     (
@@ -361,10 +397,12 @@ def _run_diag_job(
         warmup_steps,
         score_steps,
         guard_mode,
+        thermo_mode,
         unlock_mode,
         rs_override,
         cold_fb_mode,
         cold_fb_c,
+        cold_ckpt_path,
     ) = job
 
     t0 = time.time()
@@ -380,6 +418,10 @@ def _run_diag_job(
     unlock_discrete = False
     h_global: torch.Tensor | None = None
     h_ahu: torch.Tensor | None = None
+    cold_model: Any = None
+    cold_unlock_discrete = False
+    cold_h_global: torch.Tensor | None = None
+    cold_h_ahu: torch.Tensor | None = None
     temp_indices: list[int] = []
     pressure_indices: list[int] = []
     recirc_indices: list[int] = []
@@ -409,24 +451,15 @@ def _run_diag_job(
     elif kind == "v4":
         base_policy = TeamV1Policy(meta, action_spec)
         extractor = BuildingGraphExtractor(meta)
-        raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-        if isinstance(raw, dict) and "model_state_dict" in raw:
-            sd = raw["model_state_dict"]
-            ckpt_unlock = bool(raw.get("unlock_discrete", True))
-            ckpt_guard = bool(raw.get("safety_guard", False))
-            ckpt_rs = float(raw.get("residual_scale", 1.0))
-        else:
-            sd = raw
-            ckpt_unlock = True
-            ckpt_guard = False
-            ckpt_rs = 1.0
-        eff_guard = ckpt_guard if guard_mode == "ckpt" else (guard_mode == "on")
+        model, ckpt_unlock, _ = _load_v4_diag_model(ckpt_path, guard_mode, thermo_mode, rs_override)
         unlock_discrete = ckpt_unlock if unlock_mode == "ckpt" else (unlock_mode == "on")
-        eff_rs = ckpt_rs if rs_override is None else float(rs_override)
-        model = ResidualHeteroGNN(hidden_dim=96, safety_guard=eff_guard, residual_scale=eff_rs)
-        model.load_state_dict(sd, strict=True)
-        model.eval()
         h_global, h_ahu = model.init_hidden(extractor.n_ahu, device="cpu")
+        if cold_fb_mode == "ckpt" and cold_ckpt_path:
+            cold_model, c_unlock, _ = _load_v4_diag_model(
+                cold_ckpt_path, guard_mode, thermo_mode, rs_override
+            )
+            cold_unlock_discrete = c_unlock if unlock_mode == "ckpt" else (unlock_mode == "on")
+            cold_h_global, cold_h_ahu = cold_model.init_hidden(extractor.n_ahu, device="cpu")
     else:
         raise ValueError(f"Unknown policy kind: {kind}")
 
@@ -455,6 +488,7 @@ def _run_diag_job(
     d_zon_sum = 0.0
     d_zon_cnt = 0
     cold_fb_steps = 0
+    roll_oat_buf: deque[float] = deque(maxlen=288)
 
     for t in range(warmup_steps + score_steps):
         is_scored = t >= warmup_steps
@@ -464,9 +498,11 @@ def _run_diag_job(
             env_act = b_act
         elif kind == "v2":
             graph = extractor.extract(obs)
+            roll_oat_buf.append(float(graph["oat_c"]))
+            roll_oat_c = sum(roll_oat_buf) / len(roll_oat_buf)
             cont = b_act["continuous_action"].copy()
             disc = b_act["discrete_action"]
-            use_teamv1_fb = cold_fb_mode == "teamv1" and graph["oat_c"] < cold_fb_c
+            use_teamv1_fb = cold_fb_mode == "teamv1" and roll_oat_c < cold_fb_c
             if use_teamv1_fb:
                 env_act = b_act
                 if is_scored:
@@ -524,26 +560,45 @@ def _run_diag_job(
             b_parts = extractor.decompose_base_action(b_act)
             graph = extractor.extract(obs)
             oat_c = float(graph["global_feat"][7]) * 15.0 + 295.0 - 273.15
+            roll_oat_buf.append(oat_c)
+            roll_oat_c = sum(roll_oat_buf) / len(roll_oat_buf)
+            g_t = torch.from_numpy(graph["global_feat"])
+            a_t = torch.from_numpy(graph["ahu_feats"])
+            z_t = torch.from_numpy(graph["zone_feats"])
+            z2a_t = torch.from_numpy(graph["zone_to_ahu"])
+            ze_t = torch.from_numpy(graph["zone_edge_index"])
+            ba_c = torch.from_numpy(b_parts["base_ahu_cont"])
+            bw_c = torch.from_numpy(b_parts["base_water_cont"])
+            bz_c = torch.from_numpy(b_parts["base_zone_cont"])
+            ba_d = torch.from_numpy(b_parts["base_ahu_disc"])
+            bh_d = torch.tensor(b_parts["base_hws_disc"], dtype=torch.float32)
+
             with torch.no_grad():
                 out = model(
-                    global_feat=torch.from_numpy(graph["global_feat"]),
-                    ahu_feats=torch.from_numpy(graph["ahu_feats"]),
-                    zone_feats=torch.from_numpy(graph["zone_feats"]),
-                    zone_to_ahu=torch.from_numpy(graph["zone_to_ahu"]),
-                    zone_edge_index=torch.from_numpy(graph["zone_edge_index"]),
-                    base_ahu_cont=torch.from_numpy(b_parts["base_ahu_cont"]),
-                    base_water_cont=torch.from_numpy(b_parts["base_water_cont"]),
-                    base_zone_cont=torch.from_numpy(b_parts["base_zone_cont"]),
-                    base_ahu_disc=torch.from_numpy(b_parts["base_ahu_disc"]),
-                    base_hws_disc=torch.tensor(b_parts["base_hws_disc"], dtype=torch.float32),
-                    h_global_prev=h_global,
-                    h_ahu_prev=h_ahu,
+                    global_feat=g_t, ahu_feats=a_t, zone_feats=z_t,
+                    zone_to_ahu=z2a_t, zone_edge_index=ze_t,
+                    base_ahu_cont=ba_c, base_water_cont=bw_c, base_zone_cont=bz_c,
+                    base_ahu_disc=ba_d, base_hws_disc=bh_d,
+                    h_global_prev=h_global, h_ahu_prev=h_ahu,
                 )
                 h_global = out["h_global_next"]
                 h_ahu = out["h_ahu_next"]
 
-            cold_hit = cold_fb_mode != "none" and oat_c < cold_fb_c
+                cold_out = None
+                if cold_model is not None:
+                    cold_out = cold_model(
+                        global_feat=g_t, ahu_feats=a_t, zone_feats=z_t,
+                        zone_to_ahu=z2a_t, zone_edge_index=ze_t,
+                        base_ahu_cont=ba_c, base_water_cont=bw_c, base_zone_cont=bz_c,
+                        base_ahu_disc=ba_d, base_hws_disc=bh_d,
+                        h_global_prev=cold_h_global, h_ahu_prev=cold_h_ahu,
+                    )
+                    cold_h_global = cold_out["h_global_next"]
+                    cold_h_ahu = cold_out["h_ahu_next"]
+
+            cold_hit = cold_fb_mode != "none" and roll_oat_c < cold_fb_c
             if cold_fb_mode == "teamv1" and cold_hit:
+                active_out = out
                 env_act = b_act
                 ahu_d = b_parts["base_ahu_disc"].astype(np.int32)
                 hws_d = int(b_parts["base_hws_disc"])
@@ -551,12 +606,14 @@ def _run_diag_job(
                 wat_c = b_parts["base_water_cont"]
                 zon_c = b_parts["base_zone_cont"]
             else:
-                ahu_c = out["ahu_cont_mean"].clamp(-1.0, 1.0).numpy()
-                wat_c = out["water_cont_mean"].clamp(-1.0, 1.0).numpy()
-                zon_c = out["zone_cont_mean"].clamp(-1.0, 1.0).numpy()
-                if unlock_discrete and not (cold_fb_mode == "lock_disc" and cold_hit):
-                    ahu_d = (out["ahu_disc_logits"] > 0.0).to(torch.int32).numpy()
-                    hws_d = int((out["hws_disc_logit"] > 0.0).item())
+                active_out = cold_out if (cold_fb_mode == "ckpt" and cold_hit and cold_out is not None) else out
+                active_unlock = cold_unlock_discrete if (cold_fb_mode == "ckpt" and cold_hit and cold_out is not None) else unlock_discrete
+                ahu_c = active_out["ahu_cont_mean"].clamp(-1.0, 1.0).numpy()
+                wat_c = active_out["water_cont_mean"].clamp(-1.0, 1.0).numpy()
+                zon_c = active_out["zone_cont_mean"].clamp(-1.0, 1.0).numpy()
+                if active_unlock and not (cold_fb_mode == "lock_disc" and cold_hit):
+                    ahu_d = (active_out["ahu_disc_logits"] > 0.0).to(torch.int32).numpy()
+                    hws_d = int((active_out["hws_disc_logit"] > 0.0).item())
                 else:
                     ahu_d = b_parts["base_ahu_disc"].astype(np.int32)
                     hws_d = int(b_parts["base_hws_disc"])
@@ -574,15 +631,15 @@ def _run_diag_job(
                 elif base_hws_d == 0 and hws_d == 1:
                     hws_on_flips += 1
 
-                g_ahu = out["guard_ahu"]
-                g_hws = out["guard_hws"]
+                g_ahu = active_out["guard_ahu"]
+                g_hws = active_out["guard_hws"]
                 guard_ahu_hits += int(g_ahu.sum().item())
                 guard_hws_hits += int(bool(g_hws.item()))
-                ahu_shift = (out["ahu_disc_logits"] - out["prior_ahu_logits"]).abs()
+                ahu_shift = (active_out["ahu_disc_logits"] - active_out["prior_ahu_logits"]).abs()
                 if (~g_ahu).any():
                     max_ahu_logit_shift = max(max_ahu_logit_shift, float(ahu_shift[~g_ahu].max().item()))
                 if not bool(g_hws.item()):
-                    hws_shift = float((out["hws_disc_logit"] - out["prior_hws_logit"]).abs().item())
+                    hws_shift = float((active_out["hws_disc_logit"] - active_out["prior_hws_logit"]).abs().item())
                     max_hws_logit_shift = max(max_hws_logit_shift, hws_shift)
 
                 d_cont_sum += float(np.mean(np.abs(env_act["continuous_action"] - b_act["continuous_action"])))
@@ -717,16 +774,18 @@ def main() -> None:
     ap.add_argument("--include-fixed", action=argparse.BooleanOptionalAction, default=True, help="Chấm kèm fixed_setpoint")
     ap.add_argument("--v2-ckpt", type=Path, default=None, help="Đường dẫn checkpoint v2 (e.g. checkpoints/v2_05116.pt)")
     ap.add_argument("--ckpts", type=Path, nargs="*", default=[], help="Các checkpoint v4.1/v4.2/v4.3/v4.3b cần so sánh")
-    ap.add_argument("--guard", choices=["ckpt", "on", "off"], default="ckpt", help="Rào an toàn 2 chiều")
+    ap.add_argument("--guard", choices=["ckpt", "on", "off"], default="ckpt", help="Rào an toàn 2 chiều Bật/Tắt")
+    ap.add_argument("--thermo-guard", choices=["ckpt", "on", "off"], default="ckpt", help="Rào vật lý Continuous v4.4")
     ap.add_argument("--unlock-discrete", choices=["ckpt", "on", "off"], default="ckpt", help="Công tắc Bật/Tắt của v4")
     ap.add_argument("--residual-scale", type=float, default=None, help="Ghi đè biên residual_scale cho các checkpoint v4")
     ap.add_argument(
         "--cold-fallback-mode",
-        choices=["none", "lock_disc", "teamv1"],
+        choices=["none", "lock_disc", "teamv1", "ckpt"],
         default="none",
-        help="Thử nghiệm rẽ nhánh khi trời lạnh (< --cold-fallback-c): không dùng / giữ công tắc TeamV1 / nhường hoàn toàn TeamV1",
+        help="Thử nghiệm rẽ nhánh theo OAT trung bình trượt 24h (< --cold-fallback-c): none | lock_disc | teamv1 | ckpt",
     )
-    ap.add_argument("--cold-fallback-c", type=float, default=5.0, help="Ngưỡng OAT (°C) kích hoạt cold-fallback")
+    ap.add_argument("--cold-ckpt", type=Path, default=None, help="Checkpoint vùng rét dùng khi --cold-fallback-mode ckpt")
+    ap.add_argument("--cold-fallback-c", type=float, default=2.0, help="Ngưỡng OAT trung bình trượt 24h (°C)")
     ap.add_argument("--out", type=Path, default=Path("checkpoints/diagnostic_results.csv"))
     args = ap.parse_args()
 
@@ -746,6 +805,7 @@ def main() -> None:
         lab = f"{c.parent.name}/{c.name}" if use_parent else c.name
         policies.append((lab, "v4", str(c)))
 
+    cold_ckpt_str = str(args.cold_ckpt) if args.cold_ckpt is not None else ""
     labels = [p[0] for p in policies]
     jobs = [
         (
@@ -756,10 +816,12 @@ def main() -> None:
             warmup_steps,
             score_steps,
             args.guard,
+            args.thermo_guard,
             args.unlock_discrete,
             args.residual_scale,
             args.cold_fallback_mode,
             args.cold_fallback_c,
+            cold_ckpt_str,
         )
         for s in scens
         for lab, kind, pth in policies
@@ -768,8 +830,8 @@ def main() -> None:
     print(
         f"Chẩn đoán {len(scens)} kịch bản x {len(policies)} policy x {score_steps} bước "
         f"(warmup={warmup_steps}) = {len(jobs)} job trên {args.workers} CPU | "
-        f"guard={args.guard}, disc={args.unlock_discrete}, rs={args.residual_scale}, "
-        f"cold_fb={args.cold_fallback_mode}(<{args.cold_fallback_c:g}C)",
+        f"guard={args.guard}, thermo={args.thermo_guard}, disc={args.unlock_discrete}, rs={args.residual_scale}, "
+        f"cold_fb={args.cold_fallback_mode}({cold_ckpt_str or '-'} <{args.cold_fallback_c:g}C)",
         flush=True,
     )
 

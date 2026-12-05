@@ -36,9 +36,13 @@ CRITIC_RAW_DIM = GLOBAL_DIM + AHU_DIM * 2 + ZONE_DIM * 2
 # Rào an toàn vùng lạnh & vùng nóng (bảo vệ Comfort ở cả 2 chiều)
 GUARD_LOGIT = 12.0           # p(bật) >= 0.99999
 GUARD_OAT_K = 278.0          # trời ngoài < 5°C -> không tắt HWS khi TeamV1 đang bật
+THERMO_OAT_COLD_K = 285.15   # trời ngoài < 12°C -> cấm mở gió tươi xả lạnh khi TeamV1 đóng recirc (>0.9)
 _GLOBAL_OAT_IDX = 7          # global_feat[7] = (oat_k - 295) / 15
+_GLOBAL_HIGH_SP_IDX = 13     # global_feat[13] = (high_k - 295) / 5
 _AHU_MAX_COLD_IDX = 16       # ahu_feats[:, 16] = max cold_shortfall/5 của cụm phòng
 _AHU_MAX_HOT_IDX = 17        # ahu_feats[:, 17] = max hot_excess/5 của cụm phòng
+_ZONE_COLD_IDX = 2           # zone_feats[:, 2] = cold_shortfall/5
+_ZONE_HOT_IDX = 3            # zone_feats[:, 3] = hot_excess/5
 
 
 def comfort_safety_masks(
@@ -71,6 +75,49 @@ def apply_cold_guard(
     return ahu_disc_logits, hws_disc_logit
 
 
+def heating_regime_masks(
+    ahu_feats: torch.Tensor,
+    zone_feats: torch.Tensor,
+    zone_to_ahu: torch.Tensor,
+    base_ahu_cont: torch.Tensor,
+    base_ahu_disc: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Phân tách chế độ Sưởi (Heating) vs Làm mát (Cooling) cho cả single-step và sequence."""
+    is_heat_ahu = ((base_ahu_disc > 0.5) & (base_ahu_cont[..., 0] > 0.85)) | (
+        (base_ahu_disc <= 0.5)
+        & (ahu_feats[..., _AHU_MAX_COLD_IDX] > ahu_feats[..., _AHU_MAX_HOT_IDX] + 1e-6)
+    )
+    parent_heat = is_heat_ahu[zone_to_ahu] if is_heat_ahu.ndim == 1 else is_heat_ahu[:, zone_to_ahu]
+    is_heat_zone = (zone_feats[..., _ZONE_COLD_IDX] > 1e-6) | (
+        parent_heat & (zone_feats[..., _ZONE_HOT_IDX] <= 1e-6)
+    )
+    return is_heat_ahu, is_heat_zone
+
+
+def thermo_continuous_masks(
+    global_feat: torch.Tensor,
+    ahu_feats: torch.Tensor,
+    base_ahu_cont: torch.Tensor,
+    base_ahu_disc: torch.Tensor,
+    is_heat_ahu: torch.Tensor,
+) -> torch.Tensor:
+    """Mặt nạ (bool) các kênh Continuous AHU [SAT, Press, Recirc] bị khóa bởi vật lý nhiệt động lực."""
+    oat_k = global_feat[..., _GLOBAL_OAT_IDX] * 15.0 + 295.0
+    high_k = global_feat[..., _GLOBAL_HIGH_SP_IDX] * 5.0 + 295.0
+    oat_bad_oa = ((oat_k < THERMO_OAT_COLD_K) | (oat_k > high_k - 0.5)).unsqueeze(-1).expand_as(
+        base_ahu_disc
+    )
+    lock_temp = (
+        is_heat_ahu
+        & (base_ahu_disc > 0.5)
+        & (base_ahu_cont[..., 0] > 0.9)
+        & (ahu_feats[..., _AHU_MAX_HOT_IDX] <= 1e-6)
+    )
+    lock_press = torch.zeros_like(lock_temp)
+    lock_recirc = (base_ahu_disc > 0.5) & (base_ahu_cont[..., 2] > 0.9) & (is_heat_ahu | oat_bad_oa)
+    return torch.stack([lock_temp, lock_press, lock_recirc], dim=-1)
+
+
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
     return nn.Sequential(
         nn.Linear(in_dim, hidden_dim),
@@ -94,19 +141,23 @@ def apply_full_range_residual(
 
 
 class ResidualHeteroGNN(nn.Module):
-    """Spatio-Temporal Heterogeneous GNN + GRU v4.1/v4.3 cho điều khiển Hybrid HVAC."""
+    """Spatio-Temporal Heterogeneous GNN + GRU v4.1/v4.3/v4.4 cho điều khiển Hybrid HVAC."""
 
     def __init__(
         self,
         hidden_dim: int = 96,
         safety_guard: bool = False,
         residual_scale: float = 1.0,
+        dual_regime: bool = False,
+        thermo_guard: bool = False,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
-        # Không phải tham số học -> không nằm trong state_dict (checkpoint cũ vẫn nạp strict được)
+        # Không phải tham số học -> checkpoint cũ (dual_regime=False) vẫn nạp strict 101 tensor được
         self.safety_guard = bool(safety_guard)
         self.residual_scale = float(residual_scale)
+        self.dual_regime = bool(dual_regime)
+        self.thermo_guard = bool(thermo_guard)
 
         # 1. Bộ mã hóa đặc trưng nút
         self.global_enc = nn.Sequential(
@@ -149,19 +200,25 @@ class ResidualHeteroGNN(nn.Module):
         self.ahu_cont_head = _mlp(hidden_dim, hidden_dim, 3)
         self.water_cont_head = _mlp(hidden_dim, hidden_dim, 2)
         self.zone_cont_head = _mlp(hidden_dim, hidden_dim, 2)
+        if self.dual_regime:
+            self.ahu_heat_head = _mlp(hidden_dim, hidden_dim, 3)
+            self.zone_heat_head = _mlp(hidden_dim, hidden_dim, 2)
 
         # 7. Đầu ra Discrete Logits (Bật/Tắt K cụm AHU + 1 hệ thống nước nóng HWS)
         self.ahu_disc_head = _mlp(hidden_dim, hidden_dim, 1)
         self.water_disc_head = _mlp(hidden_dim, hidden_dim, 1)
 
         # Zero-init tất cả lớp cuối Actor để vòng 0 khớp chính xác 100% với TeamV1Policy
-        for head in (
+        actor_heads = [
             self.ahu_cont_head,
             self.water_cont_head,
             self.zone_cont_head,
             self.ahu_disc_head,
             self.water_disc_head,
-        ):
+        ]
+        if self.dual_regime:
+            actor_heads.extend([self.ahu_heat_head, self.zone_heat_head])
+        for head in actor_heads:
             last_linear = head[-1]
             assert isinstance(last_linear, nn.Linear)
             nn.init.zeros_(last_linear.weight)
@@ -171,6 +228,9 @@ class ResidualHeteroGNN(nn.Module):
         self.ahu_log_std = nn.Parameter(torch.full((3,), -2.3))
         self.water_log_std = nn.Parameter(torch.full((2,), -2.3))
         self.zone_log_std = nn.Parameter(torch.full((2,), -2.3))
+        if self.dual_regime:
+            self.ahu_heat_log_std = nn.Parameter(torch.full((3,), -2.3))
+            self.zone_heat_log_std = nn.Parameter(torch.full((2,), -2.3))
 
         # 8. Đầu ước lượng giá trị trạng thái V(s) (Critic tách độc lập gradient)
         critic_in_dim = CRITIC_RAW_DIM + hidden_dim * 3
@@ -273,9 +333,28 @@ class ResidualHeteroGNN(nn.Module):
         h_z = h_z + self.zone_upd(torch.cat([h_z, parent_a, g_for_z], dim=-1))
 
         # Bước E: Xuất không gian residual tự do & không gian hành động Hybrid
-        ahu_raw_mean = self.ahu_cont_head(h_a)
+        is_heat_ahu, is_heat_zone = heating_regime_masks(
+            ahu_feats, zone_feats, zone_to_ahu, base_ahu_cont, base_ahu_disc
+        )
+        if self.dual_regime:
+            ahu_raw_mean = torch.where(
+                is_heat_ahu.unsqueeze(-1), self.ahu_heat_head(h_a), self.ahu_cont_head(h_a)
+            )
+            zone_raw_mean = torch.where(
+                is_heat_zone.unsqueeze(-1), self.zone_heat_head(h_z), self.zone_cont_head(h_z)
+            )
+        else:
+            ahu_raw_mean = self.ahu_cont_head(h_a)
+            zone_raw_mean = self.zone_cont_head(h_z)
         water_raw_mean = self.water_cont_head(h_g)
-        zone_raw_mean = self.zone_cont_head(h_z)
+
+        if self.thermo_guard:
+            guard_ahu_cont = thermo_continuous_masks(
+                global_feat, ahu_feats, base_ahu_cont, base_ahu_disc, is_heat_ahu
+            )
+            ahu_raw_mean = torch.where(guard_ahu_cont, torch.zeros_like(ahu_raw_mean), ahu_raw_mean)
+        else:
+            guard_ahu_cont = torch.zeros_like(ahu_raw_mean, dtype=torch.bool)
 
         ahu_cont_mean = apply_full_range_residual(
             base_ahu_cont, ahu_raw_mean, residual_scale=self.residual_scale
@@ -337,6 +416,9 @@ class ResidualHeteroGNN(nn.Module):
             "prior_hws_logit": prior_hws_logit,     # ()
             "guard_ahu": guard_ahu,                 # (K,) bool
             "guard_hws": guard_hws,                 # ()   bool
+            "is_heat_ahu": is_heat_ahu,             # (K,) bool
+            "is_heat_zone": is_heat_zone,           # (V,) bool
+            "guard_ahu_cont": guard_ahu_cont,       # (K, 3) bool
             "value": value,                         # ()
             "h_global_next": h_g_next,              # (1, H)
             "h_ahu_next": h_a_next,                 # (K, H)
@@ -435,9 +517,28 @@ class ResidualHeteroGNN(nn.Module):
         h_z = h_z + self.zone_upd(torch.cat([h_z, parent_a, g_for_z], dim=-1))
 
         # Bước E: Xuất đồng loạt toàn bộ đầu ra Actor & Critic
-        ahu_raw_mean = self.ahu_cont_head(h_a)
+        is_heat_ahu, is_heat_zone = heating_regime_masks(
+            ahu_seq, zone_seq, zone_to_ahu, base_ahu_cont_seq, base_ahu_disc_seq
+        )
+        if self.dual_regime:
+            ahu_raw_mean = torch.where(
+                is_heat_ahu.unsqueeze(-1), self.ahu_heat_head(h_a), self.ahu_cont_head(h_a)
+            )
+            zone_raw_mean = torch.where(
+                is_heat_zone.unsqueeze(-1), self.zone_heat_head(h_z), self.zone_cont_head(h_z)
+            )
+        else:
+            ahu_raw_mean = self.ahu_cont_head(h_a)
+            zone_raw_mean = self.zone_cont_head(h_z)
         water_raw_mean = self.water_cont_head(h_g)
-        zone_raw_mean = self.zone_cont_head(h_z)
+
+        if self.thermo_guard:
+            guard_ahu_cont = thermo_continuous_masks(
+                global_seq, ahu_seq, base_ahu_cont_seq, base_ahu_disc_seq, is_heat_ahu
+            )
+            ahu_raw_mean = torch.where(guard_ahu_cont, torch.zeros_like(ahu_raw_mean), ahu_raw_mean)
+        else:
+            guard_ahu_cont = torch.zeros_like(ahu_raw_mean, dtype=torch.bool)
 
         ahu_cont_mean = apply_full_range_residual(
             base_ahu_cont_seq, ahu_raw_mean, residual_scale=self.residual_scale
@@ -498,6 +599,9 @@ class ResidualHeteroGNN(nn.Module):
             "prior_hws_logit": prior_hws_logit,     # (T,)
             "guard_ahu": guard_ahu,                 # (T, K) bool
             "guard_hws": guard_hws,                 # (T,)   bool
+            "is_heat_ahu": is_heat_ahu,             # (T, K) bool
+            "is_heat_zone": is_heat_zone,           # (T, V) bool
+            "guard_ahu_cont": guard_ahu_cont,       # (T, K, 3) bool
             "values": values,                       # (T,)
             "h_global_next": h_g_cur,               # (1, H)
             "h_ahu_next": h_a_cur,                  # (K, H)
