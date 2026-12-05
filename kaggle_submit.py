@@ -1,4 +1,4 @@
-"""File nộp bài chuẩn Kaggle v4.1/v4.2 (chọn checkpoint qua CKPT_NAME): Spatio-Temporal Hybrid GNN-GRU + 100% Sensors & Spatial Graph."""
+"""File nộp bài chuẩn Kaggle v4.1/v4.2/v4.3 (tự đọc checkpoint & metadata): Spatio-Temporal Hybrid GNN-GRU."""
 
 from collections import deque
 import math
@@ -93,14 +93,18 @@ GUARD_LOGIT = 12.0
 GUARD_OAT_K = 278.0
 
 
-def cold_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc):
-    """Bản sao y hệt smart_buildings/ml/residual_gnn.py::cold_safety_masks."""
+def comfort_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc):
+    """Bản sao y hệt smart_buildings/ml/residual_gnn.py::comfort_safety_masks."""
     cold_ahu = ahu_feats[..., 16] > 1e-6
+    hot_ahu = ahu_feats[..., 17] > 1e-6
     any_cold = cold_ahu.any(dim=-1)
     oat_cold = global_feat[..., 7] < (GUARD_OAT_K - 295.0) / 15.0
-    guard_ahu = (base_ahu_disc > 0.5) & cold_ahu
+    guard_ahu = (base_ahu_disc > 0.5) & (cold_ahu | hot_ahu)
     guard_hws = (base_hws_disc > 0.5) & (any_cold | oat_cold)
     return guard_ahu, guard_hws
+
+
+cold_safety_masks = comfort_safety_masks
 
 
 def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
@@ -112,15 +116,23 @@ def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
     )
 
 
-def apply_full_range_residual(base: torch.Tensor, raw_delta: torch.Tensor) -> torch.Tensor:
-    u = torch.tanh(0.35 * raw_delta)
+def apply_full_range_residual(
+    base: torch.Tensor, raw_delta: torch.Tensor, residual_scale: float = 1.0
+) -> torch.Tensor:
+    u = float(residual_scale) * torch.tanh(0.35 * raw_delta)
     return base + torch.where(u >= 0.0, u * (1.0 - base), u * (1.0 + base))
 
 
 class ResidualHeteroGNN(nn.Module):
-    def __init__(self, hidden_dim: int = 96, safety_guard: bool = False):
+    def __init__(
+        self,
+        hidden_dim: int = 96,
+        safety_guard: bool = False,
+        residual_scale: float = 1.0,
+    ):
         super().__init__()
         self.safety_guard = bool(safety_guard)
+        self.residual_scale = float(residual_scale)
         self.hidden_dim = hidden_dim
 
         self.global_enc = nn.Sequential(
@@ -271,9 +283,15 @@ class ResidualHeteroGNN(nn.Module):
         water_raw_mean = self.water_cont_head(h_g)
         zone_raw_mean = self.zone_cont_head(h_z)
 
-        ahu_cont_mean = apply_full_range_residual(base_ahu_cont, ahu_raw_mean)
-        water_cont_mean = apply_full_range_residual(base_water_cont, water_raw_mean)
-        zone_cont_mean = apply_full_range_residual(base_zone_cont, zone_raw_mean)
+        ahu_cont_mean = apply_full_range_residual(
+            base_ahu_cont, ahu_raw_mean, residual_scale=self.residual_scale
+        )
+        water_cont_mean = apply_full_range_residual(
+            base_water_cont, water_raw_mean, residual_scale=self.residual_scale
+        )
+        zone_cont_mean = apply_full_range_residual(
+            base_zone_cont, zone_raw_mean, residual_scale=self.residual_scale
+        )
 
         prior_ahu_logits = (2.0 * base_ahu_disc - 1.0) * PRIOR_LOGIT_STRENGTH
         prior_hws_logit = (2.0 * base_hws_disc - 1.0) * PRIOR_LOGIT_STRENGTH
@@ -285,7 +303,7 @@ class ResidualHeteroGNN(nn.Module):
             self.water_disc_head(h_g).squeeze(-1)
         )
         if self.safety_guard:
-            g_ahu, g_hws = cold_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc)
+            g_ahu, g_hws = comfort_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc)
             ahu_disc_logits = torch.where(g_ahu, ahu_disc_logits.clamp(min=GUARD_LOGIT), ahu_disc_logits)
             hws_disc_logit = torch.where(g_hws, hws_disc_logit.clamp(min=GUARD_LOGIT), hws_disc_logit)
 
@@ -857,6 +875,7 @@ class SubmissionPolicy(Policy):
         loaded_mae: Any = None
         loaded_ver: Any = "?"
         ckpt_guard = False
+        ckpt_residual_scale = 1.0
 
         if CHECKPOINT_PATH is not None and CHECKPOINT_PATH.exists():
             try:
@@ -868,6 +887,7 @@ class SubmissionPolicy(Policy):
                     loaded_mae = state.get("val_mae", None)
                     loaded_ver = state.get("version", "?")
                     ckpt_guard = bool(state.get("safety_guard", False))
+                    ckpt_residual_scale = float(state.get("residual_scale", 1.0))
                 else:
                     self.model.load_state_dict(state)
                 self.has_weights = True
@@ -876,15 +896,17 @@ class SubmissionPolicy(Policy):
                 self.has_weights = False
 
         self.model.safety_guard = ckpt_guard if SAFETY_GUARD is None else bool(SAFETY_GUARD)
+        self.model.residual_scale = ckpt_residual_scale
 
         if not SubmissionPolicy._logged_ckpt:
             SubmissionPolicy._logged_ckpt = True
             if self.has_weights:
                 mae_str = f"{float(loaded_mae):.5f}" if isinstance(loaded_mae, (int, float)) else "?"
                 print(
-                    f"[SubmissionPolicy v4.1] Loaded {CHECKPOINT_PATH} | ver={loaded_ver} | "
+                    f"[SubmissionPolicy v4.3] Loaded {CHECKPOINT_PATH} | ver={loaded_ver} | "
                     f"iter={loaded_iter} | val_mae={mae_str} | unlock_discrete={self.unlock_discrete} | "
-                    f"safety_guard={self.model.safety_guard} | has_weights={self.has_weights}"
+                    f"safety_guard={self.model.safety_guard} | residual_scale={self.model.residual_scale:.2f} | "
+                    f"has_weights={self.has_weights}"
                 )
                 if isinstance(loaded_iter, int) and loaded_iter == 0:
                     print("  [CANH BAO] Checkpoint dang o Iter 0 (chua co cap nhat nao vuot qua TeamV1)!")
@@ -977,7 +999,7 @@ if __name__ == "__main__":
         os.environ["HEARTH_HOST_SMART_BUILDINGS_MAX_STEPS"] = "12"
         smoke_dir = _prepare_smoke_mount(DATA_ROOT)
         server.run(competition_data_folder=str(smoke_dir))
-        print("Kaggle v4.1 Commit Smoke Test OK -> Sẵn sàng bấm Submit!")
+        print("Kaggle v4.3 Commit Smoke Test OK -> Sẵn sàng bấm Submit!")
     else:
         from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
 
@@ -990,8 +1012,12 @@ if __name__ == "__main__":
         for _ in range(5):
             obs, _, _, _, _ = env.step(pol.get_action(obs))
         print(
-            "Local v4.1 SubmissionPolicy check OK! has_weights =",
+            "Local v4.3 SubmissionPolicy check OK! has_weights =",
             pol.has_weights,
             "| unlock_discrete =",
             pol.unlock_discrete,
+            "| safety_guard =",
+            pol.model.safety_guard,
+            "| residual_scale =",
+            pol.model.residual_scale,
         )

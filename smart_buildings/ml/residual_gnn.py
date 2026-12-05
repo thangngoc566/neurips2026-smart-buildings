@@ -33,26 +33,31 @@ PRIOR_LOGIT_STRENGTH = 3.8
 MAX_LOGIT_SHIFT = 6.5
 CRITIC_RAW_DIM = GLOBAL_DIM + AHU_DIM * 2 + ZONE_DIM * 2
 
-# Rào an toàn vùng lạnh (xem docstring mục 6)
+# Rào an toàn vùng lạnh & vùng nóng (bảo vệ Comfort ở cả 2 chiều)
 GUARD_LOGIT = 12.0           # p(bật) >= 0.99999
 GUARD_OAT_K = 278.0          # trời ngoài < 5°C -> không tắt HWS khi TeamV1 đang bật
 _GLOBAL_OAT_IDX = 7          # global_feat[7] = (oat_k - 295) / 15
 _AHU_MAX_COLD_IDX = 16       # ahu_feats[:, 16] = max cold_shortfall/5 của cụm phòng
+_AHU_MAX_HOT_IDX = 17        # ahu_feats[:, 17] = max hot_excess/5 của cụm phòng
 
 
-def cold_safety_masks(
+def comfort_safety_masks(
     global_feat: torch.Tensor,
     ahu_feats: torch.Tensor,
     base_ahu_disc: torch.Tensor,
     base_hws_disc: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Mặt nạ (bool) các công tắc bắt buộc giữ BẬT. Chạy được cho 1 bước hoặc cả chuỗi T bước."""
+    """Mặt nạ (bool) các công tắc bắt buộc giữ BẬT khi TeamV1 đang sưởi/làm mát bảo vệ Comfort."""
     cold_ahu = ahu_feats[..., _AHU_MAX_COLD_IDX] > 1e-6                  # (K,) | (T, K)
+    hot_ahu = ahu_feats[..., _AHU_MAX_HOT_IDX] > 1e-6                    # (K,) | (T, K)
     any_cold = cold_ahu.any(dim=-1)                                       # ()   | (T,)
     oat_cold = global_feat[..., _GLOBAL_OAT_IDX] < (GUARD_OAT_K - 295.0) / 15.0
-    guard_ahu = (base_ahu_disc > 0.5) & cold_ahu
+    guard_ahu = (base_ahu_disc > 0.5) & (cold_ahu | hot_ahu)
     guard_hws = (base_hws_disc > 0.5) & (any_cold | oat_cold)
     return guard_ahu, guard_hws
+
+
+cold_safety_masks = comfort_safety_masks
 
 
 def apply_cold_guard(
@@ -75,24 +80,33 @@ def _mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
     )
 
 
-def apply_full_range_residual(base: torch.Tensor, raw_delta: torch.Tensor) -> torch.Tensor:
-    """ Ánh xạ khả vi trơn phủ trọn 100% miền [-1.0, +1.0] từ mọi điểm neo `base`.
+def apply_full_range_residual(
+    base: torch.Tensor, raw_delta: torch.Tensor, residual_scale: float = 1.0
+) -> torch.Tensor:
+    """Ánh xạ khả vi trơn trong biên `residual_scale` phủ tới [-1.0, +1.0] từ điểm neo `base`.
 
-    Hệ số 0.35 giữ độ nhạy dịu quanh `TeamV1` (giống v2), trong khi `raw_delta -> ±inf`
-    vẫn tiến sát 100% hai biên [-1.0, +1.0]. Khi raw_delta = 0 -> đúng bằng `base`.
+    Hệ số 0.35 giữ độ nhạy dịu quanh `TeamV1`, trong khi `residual_scale` (vd. 0.45 ở v4.3)
+    hạn chế kéo vọt biên gây sập nhiệt độ hay tốn điện đột ngột ở tòa nhà chưa từng thấy.
+    Khi `residual_scale = 1.0` giữ nguyên toán học v4.1/v4.2; khi `raw_delta = 0` -> đúng bằng `base`.
     """
-    u = torch.tanh(0.35 * raw_delta)
+    u = float(residual_scale) * torch.tanh(0.35 * raw_delta)
     return base + torch.where(u >= 0.0, u * (1.0 - base), u * (1.0 + base))
 
 
 class ResidualHeteroGNN(nn.Module):
-    """Spatio-Temporal Heterogeneous GNN + GRU v4.1 cho điều khiển Hybrid HVAC."""
+    """Spatio-Temporal Heterogeneous GNN + GRU v4.1/v4.3 cho điều khiển Hybrid HVAC."""
 
-    def __init__(self, hidden_dim: int = 96, safety_guard: bool = False):
+    def __init__(
+        self,
+        hidden_dim: int = 96,
+        safety_guard: bool = False,
+        residual_scale: float = 1.0,
+    ):
         super().__init__()
         self.hidden_dim = hidden_dim
         # Không phải tham số học -> không nằm trong state_dict (checkpoint cũ vẫn nạp strict được)
         self.safety_guard = bool(safety_guard)
+        self.residual_scale = float(residual_scale)
 
         # 1. Bộ mã hóa đặc trưng nút
         self.global_enc = nn.Sequential(
@@ -263,9 +277,15 @@ class ResidualHeteroGNN(nn.Module):
         water_raw_mean = self.water_cont_head(h_g)
         zone_raw_mean = self.zone_cont_head(h_z)
 
-        ahu_cont_mean = apply_full_range_residual(base_ahu_cont, ahu_raw_mean)
-        water_cont_mean = apply_full_range_residual(base_water_cont, water_raw_mean)
-        zone_cont_mean = apply_full_range_residual(base_zone_cont, zone_raw_mean)
+        ahu_cont_mean = apply_full_range_residual(
+            base_ahu_cont, ahu_raw_mean, residual_scale=self.residual_scale
+        )
+        water_cont_mean = apply_full_range_residual(
+            base_water_cont, water_raw_mean, residual_scale=self.residual_scale
+        )
+        zone_cont_mean = apply_full_range_residual(
+            base_zone_cont, zone_raw_mean, residual_scale=self.residual_scale
+        )
 
         prior_ahu_logits = (2.0 * base_ahu_disc - 1.0) * PRIOR_LOGIT_STRENGTH
         prior_hws_logit = (2.0 * base_hws_disc - 1.0) * PRIOR_LOGIT_STRENGTH
@@ -277,10 +297,15 @@ class ResidualHeteroGNN(nn.Module):
             self.water_disc_head(h_g).squeeze(-1)
         )
         if self.safety_guard:
-            g_ahu, g_hws = cold_safety_masks(global_feat, ahu_feats, base_ahu_disc, base_hws_disc)
-            ahu_disc_logits, hws_disc_logit = apply_cold_guard(
-                ahu_disc_logits, hws_disc_logit, g_ahu, g_hws
+            guard_ahu, guard_hws = comfort_safety_masks(
+                global_feat, ahu_feats, base_ahu_disc, base_hws_disc
             )
+            ahu_disc_logits, hws_disc_logit = apply_cold_guard(
+                ahu_disc_logits, hws_disc_logit, guard_ahu, guard_hws
+            )
+        else:
+            guard_ahu = torch.zeros_like(base_ahu_disc, dtype=torch.bool)
+            guard_hws = torch.zeros_like(base_hws_disc, dtype=torch.bool)
 
         # Tách hoàn toàn gradient của Critic khỏi Actor Backbone
         raw_critic = torch.cat(
@@ -310,6 +335,8 @@ class ResidualHeteroGNN(nn.Module):
             "hws_disc_logit": hws_disc_logit,       # ()
             "prior_ahu_logits": prior_ahu_logits,   # (K,)
             "prior_hws_logit": prior_hws_logit,     # ()
+            "guard_ahu": guard_ahu,                 # (K,) bool
+            "guard_hws": guard_hws,                 # ()   bool
             "value": value,                         # ()
             "h_global_next": h_g_next,              # (1, H)
             "h_ahu_next": h_a_next,                 # (K, H)
@@ -412,9 +439,15 @@ class ResidualHeteroGNN(nn.Module):
         water_raw_mean = self.water_cont_head(h_g)
         zone_raw_mean = self.zone_cont_head(h_z)
 
-        ahu_cont_mean = apply_full_range_residual(base_ahu_cont_seq, ahu_raw_mean)
-        water_cont_mean = apply_full_range_residual(base_water_cont_seq, water_raw_mean)
-        zone_cont_mean = apply_full_range_residual(base_zone_cont_seq, zone_raw_mean)
+        ahu_cont_mean = apply_full_range_residual(
+            base_ahu_cont_seq, ahu_raw_mean, residual_scale=self.residual_scale
+        )
+        water_cont_mean = apply_full_range_residual(
+            base_water_cont_seq, water_raw_mean, residual_scale=self.residual_scale
+        )
+        zone_cont_mean = apply_full_range_residual(
+            base_zone_cont_seq, zone_raw_mean, residual_scale=self.residual_scale
+        )
 
         prior_ahu_logits = (2.0 * base_ahu_disc_seq - 1.0) * PRIOR_LOGIT_STRENGTH
         prior_hws_logit = (2.0 * base_hws_disc_seq - 1.0) * PRIOR_LOGIT_STRENGTH
@@ -426,10 +459,15 @@ class ResidualHeteroGNN(nn.Module):
             self.water_disc_head(h_g).squeeze(-1)
         )
         if self.safety_guard:
-            g_ahu, g_hws = cold_safety_masks(global_seq, ahu_seq, base_ahu_disc_seq, base_hws_disc_seq)
-            ahu_disc_logits, hws_disc_logit = apply_cold_guard(
-                ahu_disc_logits, hws_disc_logit, g_ahu, g_hws
+            guard_ahu, guard_hws = comfort_safety_masks(
+                global_seq, ahu_seq, base_ahu_disc_seq, base_hws_disc_seq
             )
+            ahu_disc_logits, hws_disc_logit = apply_cold_guard(
+                ahu_disc_logits, hws_disc_logit, guard_ahu, guard_hws
+            )
+        else:
+            guard_ahu = torch.zeros_like(base_ahu_disc_seq, dtype=torch.bool)
+            guard_hws = torch.zeros_like(base_hws_disc_seq, dtype=torch.bool)
 
         raw_critic = torch.cat(
             [
@@ -458,6 +496,8 @@ class ResidualHeteroGNN(nn.Module):
             "hws_disc_logit": hws_disc_logit,       # (T,)
             "prior_ahu_logits": prior_ahu_logits,   # (T, K)
             "prior_hws_logit": prior_hws_logit,     # (T,)
+            "guard_ahu": guard_ahu,                 # (T, K) bool
+            "guard_hws": guard_hws,                 # (T,)   bool
             "values": values,                       # (T,)
             "h_global_next": h_g_cur,               # (1, H)
             "h_ahu_next": h_a_cur,                  # (K, H)

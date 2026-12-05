@@ -55,73 +55,81 @@ from smart_buildings.evaluate import (
 )
 from smart_buildings.ml.feature_extractor import BuildingGraphExtractor
 from smart_buildings.ml.residual_gnn import ResidualHeteroGNN, apply_full_range_residual
-from smart_buildings.ml.scenario_split import build_split, short_key
+from smart_buildings.ml.scenario_split import build_split, climate_bucket, short_key, weather_mean_temp_c
 
 
-def _interleave_climate_group(dirs: list[Path], rng: random.Random) -> list[str]:
-    """Xếp xen kẽ các thành phố khác nhau (và tòa nhà khác nhau) trong cùng nhóm Lạnh hoặc Nóng."""
-    by_city: dict[str, list[Path]] = {}
-    for d in dirs:
-        city = d.name.split("_")[0]
-        by_city.setdefault(city, []).append(d)
+def _interleave_temp_bucket(dirs: list[Path], rng: random.Random) -> list[str]:
+    """Xếp xen kẽ các dải nhiệt độ (cực trị & ôn hòa) và các tòa nhà trong cùng nhóm khí hậu."""
+    if len(dirs) <= 1:
+        return [d.as_posix() for d in dirs]
 
-    for c_list in by_city.values():
-        rng.shuffle(c_list)
+    ranked = sorted(dirs, key=lambda d: (weather_mean_temp_c(d.name), rng.random()))
+    n_q = min(4, len(ranked))
+    quartiles: list[list[Path]] = [[] for _ in range(n_q)]
+    q_size = math.ceil(len(ranked) / n_q)
+    for idx, d in enumerate(ranked):
+        quartiles[min(n_q - 1, idx // q_size)].append(d)
+    for q in quartiles:
+        rng.shuffle(q)
 
-    city_keys = sorted(by_city.keys())
-    rng.shuffle(city_keys)
+    # Đan xen từ hai cực vào giữa (VD: 0, 3, 1, 2) để các kịch bản cực đoan phân tán đều
+    q_order = list(range(n_q))
+    if n_q == 4:
+        q_order = [0, 3, 1, 2]
+    elif n_q == 3:
+        q_order = [0, 2, 1]
 
     ordered: list[str] = []
-    max_len = max((len(v) for v in by_city.values()), default=0)
+    max_len = max(len(q) for q in quartiles)
     for col in range(max_len):
-        for ck in city_keys:
-            if col < len(by_city[ck]):
-                ordered.append(by_city[ck][col].as_posix())
+        for qi in q_order:
+            if col < len(quartiles[qi]):
+                ordered.append(quartiles[qi][col].as_posix())
     return ordered
 
 
 def partition_scenarios_balanced(
     all_dirs: list[Path], num_workers: int, seed: int = 42
 ) -> list[list[str]]:
-    """Chia đều 36 kịch bản sao cho mọi lượt 4 Worker luôn chạy 2 Lạnh + 2 Nóng khác thành phố."""
+    """Chia kịch bản theo nhiệt độ 30 ngày thật sao cho mọi lượt Worker đều trộn Lạnh (<15C) + Nóng (>=25C) + Ôn hòa."""
     rng = random.Random(seed)
-    cold_tokens = ("fairbanks", "minneapolis", "denver")
+    grouped: dict[str, list[Path]] = {"cold": [], "hot": [], "mild": []}
+    for d in all_dirs:
+        grouped[climate_bucket(d)].append(d)
 
-    cold_dirs = [d for d in all_dirs if any(tok in d.name for tok in cold_tokens)]
-    hot_dirs = [d for d in all_dirs if d not in cold_dirs]
-
-    cold_ordered = _interleave_climate_group(cold_dirs, rng)
-    hot_ordered = _interleave_climate_group(hot_dirs, rng)
+    ordered: dict[str, list[str]] = {
+        b: _interleave_temp_bucket(lst, rng) for b, lst in grouped.items()
+    }
+    pos: dict[str, int] = {b: 0 for b in ordered}
 
     queues: list[list[str]] = [[] for _ in range(num_workers)]
-    c_idx = 0
-    h_idx = 0
+    total = sum(len(v) for v in ordered.values())
+    done = 0
     slot = 0
 
-    while c_idx < len(cold_ordered) or h_idx < len(hot_ordered):
-        n_cold_slot = min(num_workers // 2 if num_workers >= 2 else 1, len(cold_ordered) - c_idx)
-        n_hot_slot = min(num_workers - n_cold_slot, len(hot_ordered) - h_idx)
-        # Bù thêm từ nhóm còn dư nếu 1 nhóm đã hết trước
-        while (n_cold_slot + n_hot_slot) < num_workers and (
-            c_idx + n_cold_slot < len(cold_ordered) or h_idx + n_hot_slot < len(hot_ordered)
-        ):
-            if c_idx + n_cold_slot < len(cold_ordered):
-                n_cold_slot += 1
-            elif h_idx + n_hot_slot < len(hot_ordered):
-                n_hot_slot += 1
+    while done < total:
+        slot_items: list[str] = []
+        # Bảo đảm mỗi slot có tối thiểu 1 kịch bản mỗi nhóm còn hàng (Lạnh -> Nóng -> Ôn hòa)
+        for b in ("cold", "hot", "mild"):
+            if len(slot_items) < num_workers and pos[b] < len(ordered[b]):
+                slot_items.append(ordered[b][pos[b]])
+                pos[b] += 1
+                done += 1
 
-        slot_items = (
-            cold_ordered[c_idx : c_idx + n_cold_slot]
-            + hot_ordered[h_idx : h_idx + n_hot_slot]
-        )
-        c_idx += n_cold_slot
-        h_idx += n_hot_slot
+        # Các ghế còn lại trong slot lấy từ nhóm còn nhiều nhất để cân bằng tỷ lệ tới cuối danh sách
+        while len(slot_items) < num_workers and done < total:
+            rem_buckets = [b for b in ("cold", "hot", "mild") if pos[b] < len(ordered[b])]
+            if not rem_buckets:
+                break
+            best_b = max(rem_buckets, key=lambda b: len(ordered[b]) - pos[b])
+            slot_items.append(ordered[best_b][pos[best_b]])
+            pos[best_b] += 1
+            done += 1
 
         if not slot_items:
             break
 
-        # Xoay vị trí Worker qua từng slot để mọi Worker luân phiên học cả Lạnh lẫn Nóng
-        rot = ((num_workers // 2) * slot) % num_workers
+        rot = (slot * max(1, num_workers - 1)) % num_workers
         for i, path_str in enumerate(slot_items):
             queues[(rot + i) % num_workers].append(path_str)
         slot += 1
@@ -137,9 +145,10 @@ def evaluate_hybrid_log_prob(
     act_zone_raw: torch.Tensor,
     act_ahu_disc: torch.Tensor,
     act_hws_disc: torch.Tensor,
+    zone_to_ahu: torch.Tensor,
     unlock_discrete: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tính log_prob & entropy chuẩn hóa trong không gian residual tự do (bỏ entropy khỏi Bernoulli)."""
+    """Tính log_prob & entropy chuẩn hóa trong không gian residual (mask AHU tắt & rào an toàn)."""
     std_ahu = torch.exp(model.ahu_log_std.clamp(-3.5, -1.0))
     std_water = torch.exp(model.water_log_std.clamp(-3.5, -1.0))
     std_zone = torch.exp(model.zone_log_std.clamp(-3.5, -1.0))
@@ -149,10 +158,15 @@ def evaluate_hybrid_log_prob(
     dist_zone = Normal(out["zone_raw_mean"], std_zone)
 
     ahu_on_mask = act_ahu_disc > 0.5
+    zone_ahu_on = ahu_on_mask[zone_to_ahu]
     hws_on = bool(act_hws_disc.item() > 0.5)
 
-    lp_parts = [dist_zone.log_prob(act_zone_raw)[:, 0].mean()]
-    ent_parts = [dist_zone.entropy()[:, 0].mean()]
+    lp_parts: list[torch.Tensor] = []
+    ent_parts: list[torch.Tensor] = []
+
+    if zone_ahu_on.any():
+        lp_parts.append(dist_zone.log_prob(act_zone_raw)[zone_ahu_on, 0].mean())
+        ent_parts.append(dist_zone.entropy()[zone_ahu_on, 0].mean())
 
     if ahu_on_mask.any():
         lp_parts.append(dist_ahu.log_prob(act_ahu_raw)[ahu_on_mask].mean())
@@ -164,17 +178,30 @@ def evaluate_hybrid_log_prob(
         ent_parts.append(dist_water.entropy().mean())
         ent_parts.append(dist_zone.entropy()[:, 1].mean())
 
-    cont_lp = torch.stack(lp_parts).mean()
-    cont_ent = torch.stack(ent_parts).mean()
+    if lp_parts:
+        cont_lp = torch.stack(lp_parts).mean()
+        cont_ent = torch.stack(ent_parts).mean()
+    else:
+        cont_lp = out["zone_raw_mean"].new_zeros(())
+        cont_ent = out["zone_raw_mean"].new_zeros(())
 
     if unlock_discrete:
         dist_ahu_d = Bernoulli(logits=out["ahu_disc_logits"])
         dist_hws_d = Bernoulli(logits=out["hws_disc_logit"])
-        disc_lp = 0.5 * (
-            dist_ahu_d.log_prob(act_ahu_disc).mean()
-            + dist_hws_d.log_prob(act_hws_disc)
+        dtype = act_ahu_raw.dtype
+        free_ahu = (~out["guard_ahu"]).to(dtype)
+        free_hws = (~out["guard_hws"]).to(dtype)
+        free_ahu_cnt = free_ahu.sum()
+        has_free_ahu = (free_ahu_cnt > 0.5).to(dtype)
+        ahu_disc_lp = (dist_ahu_d.log_prob(act_ahu_disc) * free_ahu).sum() / free_ahu_cnt.clamp(min=1.0)
+        hws_disc_lp = dist_hws_d.log_prob(act_hws_disc)
+        d_cnt = has_free_ahu + free_hws
+        disc_lp = torch.where(
+            d_cnt > 0.0,
+            (has_free_ahu * ahu_disc_lp + free_hws * hws_disc_lp) / d_cnt.clamp(min=1.0),
+            torch.zeros_like(cont_lp),
         )
-        return cont_lp + 0.25 * disc_lp, cont_ent
+        return cont_lp + 0.50 * disc_lp, cont_ent
 
     return cont_lp, cont_ent
 
@@ -221,6 +248,7 @@ def _worker_process_loop(
     gae_lambda: float,
     seed: int,
     safety_guard: bool = True,
+    residual_scale: float = 1.0,
     preroll_steps: int = 0,
 ) -> None:
     """Tiến trình Worker độc lập trên 1 nhân CPU: chạy nối tiếp trọn 8,640 bước mỗi kịch bản."""
@@ -230,7 +258,11 @@ def _worker_process_loop(
     np.random.seed(seed + worker_id)
     torch.manual_seed(seed + worker_id)
 
-    model = ResidualHeteroGNN(hidden_dim=hidden_dim, safety_guard=safety_guard)
+    model = ResidualHeteroGNN(
+        hidden_dim=hidden_dim,
+        safety_guard=safety_guard,
+        residual_scale=residual_scale,
+    )
     model.eval()
 
     q_idx = 0
@@ -320,12 +352,19 @@ def _worker_process_loop(
                             model, out,
                             act_ahu_raw, act_wat_raw, act_zon_raw,
                             act_ahu_d, act_hws_d,
+                            zone_to_ahu=z2a_t,
                             unlock_discrete=unlock_discrete,
                         )
 
-                        env_ahu_c = apply_full_range_residual(b_ahu_c, act_ahu_raw).clamp(-1.0, 1.0).numpy()
-                        env_wat_c = apply_full_range_residual(b_wat_c, act_wat_raw).clamp(-1.0, 1.0).numpy()
-                        env_zon_c = apply_full_range_residual(b_zon_c, act_zon_raw).clamp(-1.0, 1.0).numpy()
+                        env_ahu_c = apply_full_range_residual(
+                            b_ahu_c, act_ahu_raw, residual_scale=model.residual_scale
+                        ).clamp(-1.0, 1.0).numpy()
+                        env_wat_c = apply_full_range_residual(
+                            b_wat_c, act_wat_raw, residual_scale=model.residual_scale
+                        ).clamp(-1.0, 1.0).numpy()
+                        env_zon_c = apply_full_range_residual(
+                            b_zon_c, act_zon_raw, residual_scale=model.residual_scale
+                        ).clamp(-1.0, 1.0).numpy()
 
                     env_act = ep.extractor.compose_env_action(
                         base_act=base_act,
@@ -505,6 +544,7 @@ class ParallelEnvPool:
         gae_lambda: float = 0.95,
         seed: int = 42,
         safety_guard: bool = True,
+        residual_scale: float = 1.0,
         stagger_steps: int = 0,
     ):
         ctx = mp.get_context("spawn")
@@ -518,7 +558,7 @@ class ParallelEnvPool:
                 target=_worker_process_loop,
                 args=(
                     w_id, child_conn, w_queue, hidden_dim, gamma, gae_lambda, seed,
-                    safety_guard, w_id * stagger_steps,
+                    safety_guard, residual_scale, w_id * stagger_steps,
                 ),
                 daemon=True,
             )
@@ -594,9 +634,10 @@ def evaluate_hybrid_log_prob_sequence(
     act_zone_raw_seq: torch.Tensor,
     act_ahu_disc_seq: torch.Tensor,
     act_hws_disc_seq: torch.Tensor,
+    zone_to_ahu: torch.Tensor,
     unlock_discrete: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tính đồng loạt vector log_prob (T,) & entropy (T,) trong không gian residual tự do."""
+    """Tính đồng loạt vector log_prob (T,) & entropy (T,) trong không gian residual (mask AHU tắt & rào an toàn)."""
     std_ahu = torch.exp(model.ahu_log_std.clamp(-3.5, -1.0))
     std_water = torch.exp(model.water_log_std.clamp(-3.5, -1.0))
     std_zone = torch.exp(model.zone_log_std.clamp(-3.5, -1.0))
@@ -607,15 +648,23 @@ def evaluate_hybrid_log_prob_sequence(
 
     z_lp = dist_zone.log_prob(act_zone_raw_seq)
     z_ent = dist_zone.entropy()
-
-    lp_sum = z_lp[:, :, 0].mean(dim=-1)
-    ent_sum = z_ent[:, :, 0].mean(dim=-1)
-    num_parts = torch.ones_like(lp_sum)
+    dtype = act_ahu_raw_seq.dtype
 
     ahu_on_mask = act_ahu_disc_seq > 0.5
-    ahu_on_f = ahu_on_mask.to(lp_sum.dtype)
+    zone_ahu_on = ahu_on_mask[:, zone_to_ahu]  # (T, V)
+    za_f = zone_ahu_on.to(dtype)
+    za_cnt = za_f.sum(dim=-1)
+    has_za = (za_cnt > 0.5).to(dtype)
+
+    za_lp = (z_lp[:, :, 0] * za_f).sum(dim=-1) / za_cnt.clamp(min=1.0)
+    za_ent = (z_ent[:, :, 0] * za_f).sum(dim=-1) / za_cnt.clamp(min=1.0)
+    lp_sum = has_za * za_lp
+    ent_sum = has_za * za_ent
+    num_parts = has_za.clone()
+
+    ahu_on_f = ahu_on_mask.to(dtype)
     ahu_on_cnt = ahu_on_f.sum(dim=-1)
-    has_ahu = (ahu_on_cnt > 0.0).to(lp_sum.dtype)
+    has_ahu = (ahu_on_cnt > 0.5).to(dtype)
 
     ahu_lp_per_k = dist_ahu.log_prob(act_ahu_raw_seq).mean(dim=-1)
     ahu_ent_per_k = dist_ahu.entropy().mean(dim=-1)
@@ -623,7 +672,7 @@ def evaluate_hybrid_log_prob_sequence(
     ent_sum = ent_sum + has_ahu * (ahu_ent_per_k * ahu_on_f).sum(dim=-1) / ahu_on_cnt.clamp(min=1.0)
     num_parts = num_parts + has_ahu
 
-    hws_on_f = (act_hws_disc_seq > 0.5).to(lp_sum.dtype)
+    hws_on_f = (act_hws_disc_seq > 0.5).to(dtype)
     w_lp = dist_water.log_prob(act_water_raw_seq).mean(dim=-1)
     w_ent = dist_water.entropy().mean(dim=-1)
     z_r1_lp = z_lp[:, :, 1].mean(dim=-1)
@@ -633,17 +682,29 @@ def evaluate_hybrid_log_prob_sequence(
     ent_sum = ent_sum + hws_on_f * (w_ent + z_r1_ent)
     num_parts = num_parts + 2.0 * hws_on_f
 
-    cont_lp = lp_sum / num_parts
-    cont_ent = ent_sum / num_parts
+    cont_lp = torch.where(
+        num_parts > 0.0, lp_sum / num_parts.clamp(min=1.0), torch.zeros_like(lp_sum)
+    )
+    cont_ent = torch.where(
+        num_parts > 0.0, ent_sum / num_parts.clamp(min=1.0), torch.zeros_like(ent_sum)
+    )
 
     if unlock_discrete:
         dist_ahu_d = Bernoulli(logits=out["ahu_disc_logits"])
         dist_hws_d = Bernoulli(logits=out["hws_disc_logit"])
-        disc_lp = 0.5 * (
-            dist_ahu_d.log_prob(act_ahu_disc_seq).mean(dim=-1)
-            + dist_hws_d.log_prob(act_hws_disc_seq)
+        free_ahu = (~out["guard_ahu"]).to(dtype)
+        free_hws = (~out["guard_hws"]).to(dtype)
+        free_ahu_cnt = free_ahu.sum(dim=-1)
+        has_free_ahu = (free_ahu_cnt > 0.5).to(dtype)
+        ahu_disc_lp = (dist_ahu_d.log_prob(act_ahu_disc_seq) * free_ahu).sum(dim=-1) / free_ahu_cnt.clamp(min=1.0)
+        hws_disc_lp = dist_hws_d.log_prob(act_hws_disc_seq)
+        d_cnt = has_free_ahu + free_hws
+        disc_lp = torch.where(
+            d_cnt > 0.0,
+            (has_free_ahu * ahu_disc_lp + free_hws * hws_disc_lp) / d_cnt.clamp(min=1.0),
+            torch.zeros_like(cont_lp),
         )
-        return cont_lp + 0.25 * disc_lp, cont_ent
+        return cont_lp + 0.50 * disc_lp, cont_ent
 
     return cont_lp, cont_ent
 
@@ -700,19 +761,23 @@ def ppo_bptt_update(
     device: torch.device,
     unlock_discrete: bool,
     ppo_epochs: int = 3,
-    seq_len: int = 16,
-    seqs_per_minibatch: int = 4,
+    seq_len: int = 32,
+    seqs_per_minibatch: int = 8,
     clip_eps: float = 0.12,
-    target_kl: float = 0.025,
+    target_kl: float = 0.015,
+    v_clip: float = 0.5,
+    v_beta: float = 0.5,
 ) -> tuple[float, float, float]:
-    """Cập nhật Clipped PPO ổn định v4.1 (Huber Value Clip + KL Early Stop + Prior KL Anchor)."""
+    """Cập nhật Clipped PPO ổn định v4.3b (Per-worker Adv norm + floor 0.05 + configurable v_clip/v_beta + Minibatch KL stop)."""
     model.train()
-    all_steps = [s for tr in worker_trajs for s in tr]
-    advs = np.array([s["adv"] for s in all_steps], dtype=np.float32)
-    adv_mean = float(advs.mean())
-    adv_std = float(advs.std() + 1e-8)
-    for s in all_steps:
-        s["norm_adv"] = (s["adv"] - adv_mean) / adv_std
+    for tr in worker_trajs:
+        if not tr:
+            continue
+        tr_advs = np.array([s["adv"] for s in tr], dtype=np.float32)
+        tr_mean = float(tr_advs.mean())
+        tr_std = max(float(tr_advs.std()), 0.05)
+        for s in tr:
+            s["norm_adv"] = float(np.clip((s["adv"] - tr_mean) / tr_std, -5.0, 5.0))
 
     raw_sequences = split_into_bptt_sequences(worker_trajs, seq_len=seq_len)
     packed_sequences = [pack_bptt_sequence(seq, device) for seq in raw_sequences]
@@ -721,17 +786,19 @@ def ppo_bptt_update(
     policy_losses: list[float] = []
     value_losses: list[float] = []
     kl_list: list[float] = []
+    stop_early = False
 
     for _ in range(ppo_epochs):
         random.shuffle(seq_indices)
         epoch_kls: list[float] = []
-        for start in range(0, len(seq_indices), seqs_per_minibatch):
+        for mb_idx, start in enumerate(range(0, len(seq_indices), seqs_per_minibatch)):
             mb_seq_ids = seq_indices[start : start + seqs_per_minibatch]
             p_loss_acc = torch.zeros((), device=device)
             v_loss_acc = torch.zeros((), device=device)
             ent_acc = torch.zeros((), device=device)
             disc_kl_acc = torch.zeros((), device=device)
             raw_l2_acc = torch.zeros((), device=device)
+            mb_kls: list[float] = []
             step_count = 0
 
             for sid in mb_seq_ids:
@@ -759,6 +826,7 @@ def ppo_bptt_update(
                     act_zone_raw_seq=pseq["act_zone_raw_seq"],
                     act_ahu_disc_seq=pseq["act_ahu_disc_seq"],
                     act_hws_disc_seq=pseq["act_hws_disc_seq"],
+                    zone_to_ahu=pseq["zone_to_ahu"],
                     unlock_discrete=unlock_discrete,
                 )
 
@@ -768,10 +836,10 @@ def ppo_bptt_update(
                 surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * pseq["adv_seq"]
 
                 v_pred = out["values"]
-                v_clipped = pseq["old_val_seq"] + (v_pred - pseq["old_val_seq"]).clamp(-0.5, 0.5)
+                v_clipped = pseq["old_val_seq"] + (v_pred - pseq["old_val_seq"]).clamp(-v_clip, v_clip)
                 v_loss_step = torch.max(
-                    F.smooth_l1_loss(v_pred, pseq["ret_seq"], beta=0.5, reduction="none"),
-                    F.smooth_l1_loss(v_clipped, pseq["ret_seq"], beta=0.5, reduction="none"),
+                    F.smooth_l1_loss(v_pred, pseq["ret_seq"], beta=v_beta, reduction="none"),
+                    F.smooth_l1_loss(v_clipped, pseq["ret_seq"], beta=v_beta, reduction="none"),
                 )
 
                 p_loss_acc = p_loss_acc - torch.min(surr1, surr2).sum()
@@ -786,19 +854,32 @@ def ppo_bptt_update(
                 raw_l2_acc = raw_l2_acc + raw_l2
 
                 if unlock_discrete:
-                    kl_ahu = kl_divergence(
+                    dtype = pseq["act_ahu_raw_seq"].dtype
+                    free_ahu = (~out["guard_ahu"]).to(dtype)
+                    free_hws = (~out["guard_hws"]).to(dtype)
+                    kl_ahu_raw = kl_divergence(
                         Bernoulli(logits=out["ahu_disc_logits"]),
                         Bernoulli(logits=out["prior_ahu_logits"]),
-                    ).mean(dim=-1)
-                    kl_hws = kl_divergence(
+                    )
+                    kl_hws_raw = kl_divergence(
                         Bernoulli(logits=out["hws_disc_logit"]),
                         Bernoulli(logits=out["prior_hws_logit"]),
                     )
-                    disc_kl_acc = disc_kl_acc + (0.5 * (kl_ahu + kl_hws)).sum()
+                    free_ahu_cnt = free_ahu.sum(dim=-1)
+                    has_free_ahu = (free_ahu_cnt > 0.5).to(dtype)
+                    kl_ahu_step = (kl_ahu_raw * free_ahu).sum(dim=-1) / free_ahu_cnt.clamp(min=1.0)
+                    d_kl_cnt = has_free_ahu + free_hws
+                    step_disc_kl = torch.where(
+                        d_kl_cnt > 0.0,
+                        (has_free_ahu * kl_ahu_step + free_hws * kl_hws_raw) / d_kl_cnt.clamp(min=1.0),
+                        torch.zeros_like(kl_hws_raw),
+                    )
+                    disc_kl_acc = disc_kl_acc + step_disc_kl.sum()
 
                 with torch.no_grad():
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean()
-                    epoch_kls.append(float(approx_kl.item()))
+                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+                    mb_kls.append(approx_kl)
+                    epoch_kls.append(approx_kl)
 
                 step_count += int(pseq["len"])
 
@@ -806,7 +887,7 @@ def ppo_bptt_update(
             mb_count = float(max(1, len(mb_seq_ids)))
             loss = (
                 p_loss_acc + 0.5 * v_loss_acc - 0.002 * ent_acc + 0.02 * disc_kl_acc
-            ) / denom + 3e-3 * raw_l2_acc / mb_count
+            ) / denom + 1e-3 * raw_l2_acc / mb_count
 
             optimizer.zero_grad()
             loss.backward()
@@ -816,12 +897,47 @@ def ppo_bptt_update(
             policy_losses.append(float((p_loss_acc / denom).item()))
             value_losses.append(float((v_loss_acc / denom).item()))
 
+            mb_kl = float(np.mean(mb_kls)) if mb_kls else 0.0
+            running_ep_kl = float(np.mean(epoch_kls)) if epoch_kls else 0.0
+            if target_kl > 0.0 and (mb_kl > 1.5 * target_kl or (mb_idx >= 3 and running_ep_kl > target_kl)):
+                stop_early = True
+                break
+
         mean_ep_kl = float(np.mean(epoch_kls)) if epoch_kls else 0.0
         kl_list.append(mean_ep_kl)
-        if target_kl > 0.0 and mean_ep_kl > target_kl:
+        if stop_early or (target_kl > 0.0 and mean_ep_kl > target_kl):
             break
 
     return float(np.mean(policy_losses)), float(np.mean(value_losses)), float(np.mean(kl_list))
+
+
+def build_optimizer(
+    model: nn.Module, lr: float, weight_decay: float = 1e-4
+) -> torch.optim.AdamW:
+    """Tạo AdamW tách 2 nhóm: không weight_decay lên `gru_gate`, `log_std`, bias và LayerNorm."""
+    decay_params: list[torch.Tensor] = []
+    no_decay_params: list[torch.Tensor] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        lname = name.lower()
+        if (
+            param.ndim < 2
+            or "bias" in lname
+            or "norm" in lname
+            or "gru_gate" in lname
+            or "log_std" in lname
+        ):
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    return torch.optim.AdamW(
+        [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
+        lr=lr,
+    )
 
 
 def _resolve_resume_files(resume_arg: Path | None, save_path: Path) -> tuple[Path | None, Path | None]:
@@ -846,6 +962,27 @@ def _resolve_resume_files(resume_arg: Path | None, save_path: Path) -> tuple[Pat
     return None, None
 
 
+def _clone_cpu_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    return {k: v.detach().cpu().clone() for k, v in state_dict.items()}
+
+
+def _update_ema_state_dict(
+    ema_sd: dict[str, torch.Tensor],
+    live_sd: dict[str, torch.Tensor],
+    decay: float,
+    step: int,
+) -> None:
+    """Cập nhật EMA trên CPU với khởi động ấm (tránh ghìm quá lâu ở trọng số iter 0)."""
+    eff_decay = min(float(decay), float(1 + step) / float(10 + step))
+    one_minus = 1.0 - eff_decay
+    for k, v_ema in ema_sd.items():
+        v_live = live_sd[k]
+        if v_ema.is_floating_point():
+            v_ema.mul_(eff_decay).add_(v_live, alpha=one_minus)
+        else:
+            v_ema.copy_(v_live)
+
+
 def _save_ckpt(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     torch.save(payload, tmp)
@@ -855,7 +992,7 @@ def _save_ckpt(path: Path, payload: dict[str, Any]) -> None:
 def main() -> None:
     wall_start = time.time()
     parser = argparse.ArgumentParser(
-        description="Train Spatio-Temporal Hybrid GNN-GRU v4.2 with 4-Worker Parallel PPO"
+        description="Train Spatio-Temporal Hybrid GNN-GRU v4.3b with 4-Worker Parallel PPO"
     )
     parser.add_argument(
         "--epochs",
@@ -871,22 +1008,42 @@ def main() -> None:
         help="Worker w chạy trước w x N ngày bằng TeamV1 -> các worker lệch pha ngày trong tuần",
     )
     parser.add_argument("--hidden-dim", type=int, default=96)
-    parser.add_argument("--seq-len", type=int, default=16, help="Độ dài chuỗi BPTT cho GRU")
+    parser.add_argument("--seq-len", type=int, default=32, help="Độ dài chuỗi BPTT cho GRU (32 = 160 phút)")
+    parser.add_argument("--seqs-per-minibatch", type=int, default=8, help="Số chuỗi mỗi minibatch PPO")
+    parser.add_argument(
+        "--residual-scale",
+        type=float,
+        default=None,
+        help="Biên độ tinh chỉnh tối đa quanh TeamV1 (mặc định 0.45 cho train mới, hoặc giữ nguyên theo checkpoint khi resume)",
+    )
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--lr-min-frac", type=float, default=0.15, help="LR cuối = lr x frac")
     parser.add_argument("--ppo-epochs", type=int, default=3)
-    parser.add_argument("--target-kl", type=float, default=0.025, help="Ngưỡng phanh sớm approx_kl của PPO")
+    parser.add_argument("--target-kl", type=float, default=0.015, help="Ngưỡng phanh sớm approx_kl của PPO")
     parser.add_argument(
-        "--discrete-warmup-frac", type=float, default=0.35,
-        help="Tỷ lệ TIẾN ĐỘ đầu phiên giữ công tắc theo TeamV1 trước khi mở khóa Hybrid Action",
+        "--gamma", type=float, default=0.98,
+        help="Hệ số chiết khấu GAE (0.98 ~ 4h; thử 0.99 ~ 8h trên phiên riêng)",
+    )
+    parser.add_argument("--gae-lambda", type=float, default=0.95, help="Hệ số GAE lambda")
+    parser.add_argument(
+        "--v-clip", type=float, default=None,
+        help="Biên clip Critic mỗi bước cập nhật (mặc định tự động: 0.5 khi gamma<=0.985, 3.0 khi gamma>0.985)",
+    )
+    parser.add_argument(
+        "--ema-decay", type=float, default=0.95,
+        help="Hệ số trung bình trượt trọng số EMA dùng chấm Val & lưu bản tốt nhất (0 = tắt EMA)",
+    )
+    parser.add_argument(
+        "--discrete-warmup-frac", type=float, default=0.45,
+        help="Tỷ lệ TIẾN ĐỘ đầu phiên giữ công tắc theo TeamV1 (>= 1.0 = chỉ tối ưu Continuous như v2)",
     )
     parser.add_argument(
         "--safety-guard", action=argparse.BooleanOptionalAction, default=True,
-        help="Rào an toàn vùng lạnh: không cho tắt AHU/HWS khi TeamV1 đang sưởi và có phòng thiếu nhiệt",
+        help="Rào an toàn 2 chiều: giữ AHU/HWS khi TeamV1 đang bảo vệ Comfort vùng lạnh hoặc vùng nóng",
     )
     parser.add_argument("--eval-every", type=int, default=20, help="Chu kỳ chấm Validation (vòng)")
     parser.add_argument("--val-warmup-steps", type=int, default=288, help="Bước khởi động không chấm (Chủ nhật)")
-    parser.add_argument("--val-steps", type=int, default=576, help="Số bước CHẤM mỗi kịch bản (576 = Thứ Hai + Thứ Ba)")
+    parser.add_argument("--val-steps", type=int, default=864, help="Số bước CHẤM mỗi kịch bản (864 = Thứ Hai..Thứ Tư)")
     parser.add_argument(
         "--gate-tol", type=float, default=0.05,
         help="Loại checkpoint nếu BẤT KỲ kịch bản Validation nào tệ hơn TeamV1 quá tỷ lệ này",
@@ -907,16 +1064,16 @@ def main() -> None:
     parser.add_argument("--save-path", type=Path, default=Path("checkpoints/residual_gnn.pt"))
     args = parser.parse_args()
 
+    v_clip = float(args.v_clip) if args.v_clip is not None else (3.0 if args.gamma > 0.985 else 0.5)
+    v_beta = 1.0 if args.gamma > 0.985 else 0.5
+    use_ema = args.ema_decay > 0.0
+
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(
-        f"=== Huấn luyện Hybrid Spatio-Temporal GNN-GRU v4.2 | Device: {device} "
-        f"| Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h | Guard: {args.safety_guard} ==="
-    )
 
     # 1. Chia dữ liệu Train / Validation (Test chạy riêng bằng eval_test.py sau khi train)
     t_data = time.time()
@@ -933,16 +1090,13 @@ def main() -> None:
         f"Dữ liệu ({time.time() - t_data:.0f}s): Train {len(train_dirs)} kịch bản x 30 ngày "
         f"| Validation {len(val_dirs)} kịch bản: {', '.join(short_key(d) for d in val_dirs)}"
     )
-    val_protocol = (
-        f"v4.2|{','.join(short_key(d) for d in val_dirs)}|w{args.val_warmup_steps}|s{args.val_steps}"
-    )
 
     steps_per_iter = args.num_workers * args.rollout_steps
     iters_per_full_epoch = math.ceil((len(train_dirs) * 8640) / steps_per_iter)
     total_iters = args.iters if args.iters is not None else max(1, int(round(args.epochs * iters_per_full_epoch)))
 
     model = ResidualHeteroGNN(hidden_dim=args.hidden_dim, safety_guard=args.safety_guard).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    optimizer = build_optimizer(model, lr=args.lr, weight_decay=1e-4)
 
     args.save_path.parent.mkdir(parents=True, exist_ok=True)
     latest_path = args.save_path.with_name(args.save_path.stem + "_latest.pt")
@@ -951,6 +1105,9 @@ def main() -> None:
     prev_completed_iters = 0
     resumed_successfully = False
     resumed_unlocked = False
+    ckpt_residual_scale: float | None = None
+    loaded_ema_sd: dict[str, torch.Tensor] | None = None
+    ema_step = 0
     best_score = math.inf
 
     train_ckpt_f, best_ckpt_f = _resolve_resume_files(args.resume_from, args.save_path)
@@ -961,8 +1118,29 @@ def main() -> None:
             model.load_state_dict(sd, strict=True)
             if isinstance(ckpt, dict):
                 prev_completed_iters = int(ckpt.get("iter", 0))
+                if "residual_scale" in ckpt:
+                    ckpt_residual_scale = float(ckpt["residual_scale"])
+                elif prev_completed_iters > 0 or str(ckpt.get("version", "")) in ("4.1", "4.2"):
+                    ckpt_residual_scale = 1.0
                 if "optimizer_state_dict" in ckpt and prev_completed_iters > 0:
-                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                    try:
+                        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                    except ValueError:
+                        print(
+                            "Lưu ý: cấu trúc optimizer khác phiên trước (v4.3 tách nhóm weight_decay) -> "
+                            "khởi tạo mới trạng thái AdamW (giữ nguyên trọng số model)."
+                        )
+                if "ema_state_dict" in ckpt and use_ema:
+                    cand_ema = ckpt["ema_state_dict"]
+                    cur_sd = model.state_dict()
+                    if (
+                        isinstance(cand_ema, dict)
+                        and set(cand_ema.keys()) == set(cur_sd.keys())
+                        and all(cand_ema[k].shape == cur_sd[k].shape for k in cur_sd)
+                    ):
+                        loaded_ema_sd = {k: v.detach().cpu().clone() for k, v in cand_ema.items()}
+                        ema_step = int(ckpt.get("ema_step", prev_completed_iters))
+                        print(f"Đã khôi phục trọng số EMA (ema_step={ema_step}) từ {train_ckpt_f.name}.")
                 resumed_unlocked = bool(ckpt.get("unlock_discrete", False))
                 if prev_completed_iters > 0:
                     resumed_successfully = True
@@ -973,9 +1151,26 @@ def main() -> None:
                 else:
                     print(f"Đã nạp trọng số khởi tạo từ: {train_ckpt_f}")
         except RuntimeError:
-            print("Checkpoint cũ khác kiến trúc -> Khởi tạo mới kiến trúc v4.2!")
+            print("Checkpoint cũ khác kiến trúc -> Khởi tạo mới kiến trúc v4.3b!")
 
-    # Kỷ lục cũ chỉ được giữ nếu chấm theo CÙNG giao thức Validation (cùng kịch bản, cùng số bước)
+    ema_sd: dict[str, torch.Tensor] | None = (
+        loaded_ema_sd if loaded_ema_sd is not None else (_clone_cpu_state_dict(model.state_dict()) if use_ema else None)
+    )
+
+    if args.residual_scale is not None:
+        residual_scale = float(args.residual_scale)
+    elif ckpt_residual_scale is not None:
+        residual_scale = ckpt_residual_scale
+    else:
+        residual_scale = 0.45
+    model.residual_scale = residual_scale
+
+    val_protocol = (
+        f"v4.3|{','.join(short_key(d) for d in val_dirs)}|w{args.val_warmup_steps}|s{args.val_steps}"
+        f"|rs{residual_scale:.2f}|g{int(args.safety_guard)}"
+    )
+
+    # Kỷ lục cũ chỉ được giữ nếu chấm theo CÙNG giao thức Validation (cùng kịch bản, cùng số bước, cùng residual_scale)
     if resumed_successfully and best_ckpt_f is not None and best_ckpt_f.exists():
         try:
             best_ckpt = torch.load(best_ckpt_f, map_location="cpu", weights_only=True)
@@ -994,22 +1189,35 @@ def main() -> None:
     lr_min = args.lr * args.lr_min_frac
 
     # Dịch hạt giống chia kịch bản theo số vòng đã học ở phiên trước để Worker học tiếp kịch bản mới
-    effective_seed = args.seed + (prev_completed_iters // 30) * 17
+    iters_per_scen = max(1, 8640 // max(1, args.rollout_steps))
+    effective_seed = args.seed + (prev_completed_iters // iters_per_scen) * 17
     worker_queues = partition_scenarios_balanced(train_dirs, args.num_workers, seed=effective_seed)
     stagger_steps = int(round(args.stagger_days * 288))
 
+    force_cont_only = args.discrete_warmup_frac >= 1.0
+    if resumed_unlocked and force_cont_only:
+        print("Lưu ý: --discrete-warmup-frac >= 1.0 -> ép khóa công tắc Bật/Tắt theo TeamV1 (chỉ tối ưu Continuous).")
+
+    print(
+        f"=== Huấn luyện v4.3b | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
+        f"| Guard: {args.safety_guard} | rs={residual_scale:.2f} | seq_len={args.seq_len} "
+        f"| gamma={args.gamma:g} v_clip={v_clip:g} kl={args.target_kl:g} ema={args.ema_decay:g} ==="
+    )
     print(
         f"Cấu hình: tối đa {total_iters} vòng x ({args.num_workers} workers x {args.rollout_steps} bước = "
         f"{steps_per_iter} bước/vòng, {iters_per_full_epoch} vòng/epoch) | lệch pha {args.stagger_days:g} ngày/worker "
         f"| mở khóa công tắc ở {args.discrete_warmup_frac:.0%} tiến độ"
-        + (" (đã mở từ phiên trước)" if resumed_unlocked else "")
+        + (" (tắt theo cấu hình)" if force_cont_only else (" (đã mở từ phiên trước)" if resumed_unlocked else ""))
     )
 
     pool = ParallelEnvPool(
         worker_queues=worker_queues,
         hidden_dim=args.hidden_dim,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
         seed=effective_seed,
         safety_guard=args.safety_guard,
+        residual_scale=residual_scale,
         stagger_steps=stagger_steps,
     )
 
@@ -1036,23 +1244,23 @@ def main() -> None:
                 flush=True,
             )
 
-        unlock_disc = resumed_unlocked
+        unlock_disc = resumed_unlocked and not force_cont_only
         for it in range(1, total_iters + 1):
             t0 = time.time()
             global_it = prev_completed_iters + it
             prog = progress_of(it - 1)
-            if not unlock_disc and prog >= args.discrete_warmup_frac:
+            if not force_cont_only and not unlock_disc and prog >= args.discrete_warmup_frac:
                 unlock_disc = True
                 print(
                     f"\n>>> [PHA 2 @ Vòng {global_it}, tiến độ {prog:.0%}] Mở khóa Hybrid Action "
-                    f"(Bật/Tắt + Liên tục, rào an toàn={args.safety_guard}) <<<\n",
+                    f"(Bật/Tắt + Liên tục, rào an toàn={args.safety_guard}, rs={residual_scale:.2f}) <<<\n",
                     flush=True,
                 )
             lr_now = lr_min + 0.5 * (args.lr - lr_min) * (1.0 + math.cos(math.pi * prog))
             for g in optimizer.param_groups:
                 g["lr"] = lr_now
 
-            cpu_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            cpu_sd = _clone_cpu_state_dict(model.state_dict())
             worker_trajs, raw_ret_sum, tags = pool.collect_parallel_rollouts(
                 cpu_state_dict=cpu_sd,
                 num_steps=args.rollout_steps,
@@ -1067,14 +1275,21 @@ def main() -> None:
                 unlock_discrete=unlock_disc,
                 ppo_epochs=args.ppo_epochs,
                 seq_len=args.seq_len,
+                seqs_per_minibatch=args.seqs_per_minibatch,
                 target_kl=args.target_kl,
+                v_clip=v_clip,
+                v_beta=v_beta,
             )
 
             dt = time.time() - t0
             total_steps_batch = sum(len(tr) for tr in worker_trajs)
             mean_step_r = raw_ret_sum / max(1, total_steps_batch)
 
-            updated_cpu_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            updated_cpu_sd = _clone_cpu_state_dict(model.state_dict())
+            if use_ema and ema_sd is not None:
+                ema_step += 1
+                _update_ema_state_dict(ema_sd, updated_cpu_sd, args.ema_decay, ema_step)
+            eval_sd = ema_sd if (use_ema and ema_sd is not None) else updated_cpu_sd
             elapsed_h = (time.time() - wall_start) / 3600.0
             hit_safe_stop = args.max_hours > 0 and elapsed_h >= args.max_hours and it < total_iters
 
@@ -1090,7 +1305,11 @@ def main() -> None:
                 "iter": global_it,
                 "unlock_discrete": unlock_disc,
                 "safety_guard": bool(args.safety_guard),
-                "version": "4.2",
+                "residual_scale": float(residual_scale),
+                "gamma": float(args.gamma),
+                "ema_decay": float(args.ema_decay),
+                "ema_step": int(ema_step),
+                "version": "4.3b",
             }
 
             should_eval = args.eval_every > 0 and (
@@ -1099,7 +1318,7 @@ def main() -> None:
             if should_eval:
                 t_ev = time.time()
                 score, per = pool.evaluate_validation_parallel(
-                    updated_cpu_sd, val_dirs, args.val_warmup_steps, args.val_steps,
+                    eval_sd, val_dirs, args.val_warmup_steps, args.val_steps,
                     unlock_discrete=unlock_disc, mode="model",
                 )
                 # +1e-3 làm mượt: kịch bản có điểm TeamV1 gần 0 không làm tỷ lệ nhảy loạn
@@ -1112,7 +1331,8 @@ def main() -> None:
                 # Cổng an toàn: (1) thắng TeamV1 về trung bình, (2) không kịch bản nào tệ hơn TeamV1 quá gate_tol
                 passes = score < mean_base and worst <= 1.0 + args.gate_tol
                 payload = {
-                    "model_state_dict": updated_cpu_sd,
+                    "model_state_dict": eval_sd,
+                    "is_ema": bool(use_ema),
                     **meta,
                     "val_mae": float(score),
                     "best_val": -float(score),
@@ -1143,18 +1363,24 @@ def main() -> None:
                     verdict = f"--> [LOẠI] {worst_key} tệ hơn TeamV1 {worst:.2f}x (> {1 + args.gate_tol:.2f}x)"
                 else:
                     verdict = f"--> [Không vượt kỷ lục {best_score:.5f}]"
+                ema_tag = "[EMA] " if use_ema else ""
                 print(
-                    f"  [Val @ Iter {global_it}] MAE = {score:.5f} (TeamV1 {mean_base:.5f}, {score / max(1e-9, mean_base):.3f}x | {n_core} kịch bản cũ {core_score / max(1e-9, core_base):.3f}x) "
+                    f"  [Val @ Iter {global_it}] {ema_tag}MAE = {score:.5f} (TeamV1 {mean_base:.5f}, {score / max(1e-9, mean_base):.3f}x | {n_core} kịch bản cũ {core_score / max(1e-9, core_base):.3f}x) "
                     f"{verdict} ({time.time() - t_ev:.0f}s)\n      {detail}",
                     flush=True,
                 )
 
-            _save_ckpt(
-                latest_path,
-                {"model_state_dict": updated_cpu_sd, "optimizer_state_dict": optimizer.state_dict(), **meta},
-            )
+            latest_payload: dict[str, Any] = {
+                "model_state_dict": updated_cpu_sd,
+                "optimizer_state_dict": optimizer.state_dict(),
+                "is_ema": False,
+                **meta,
+            }
+            if use_ema and ema_sd is not None:
+                latest_payload["ema_state_dict"] = ema_sd
+            _save_ckpt(latest_path, latest_payload)
             if args.eval_every <= 0:
-                _save_ckpt(args.save_path, {"model_state_dict": updated_cpu_sd, **meta})
+                _save_ckpt(args.save_path, {"model_state_dict": eval_sd, "is_ema": bool(use_ema), **meta})
 
             if hit_safe_stop:
                 print(

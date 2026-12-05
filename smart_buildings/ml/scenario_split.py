@@ -18,11 +18,14 @@ Mọi thứ cố định theo seed -> Kaggle và máy cá nhân sinh ra y hệt 
 from __future__ import annotations
 
 import contextlib
+import csv
 import hashlib
 import io
 import random
 import warnings
 from pathlib import Path
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHIPPED_DIR = REPO_ROOT / "smart_buildings" / "training_scenarios"
@@ -57,6 +60,74 @@ VAL_GEN_WEATHERS = ["fairbanks_5", "phoenix_6"]  # 1 lạnh + 1 nóng cho 2 tòa
 # Kịch bản CỰC ĐOAN (v4.2b): điểm thi dồn vào vài kịch bản rét/nóng cực độ (fairbanks_1 tới -42°C,
 # phoenix_5 tới 46°C) -> thêm vào Validation (cuối danh sách) để cổng an toàn bắt được checkpoint sập ở đó.
 VAL_GEN_EXTREME = ["fairbanks_1", "phoenix_5"]
+
+_WEATHER_CSV_CACHE: dict[Path, list[tuple[str, float]]] = {}
+_WEATHER_TEMP_CACHE: dict[str, float] = {}
+
+
+def weather_mean_temp_c(weather_name: str) -> float:
+    """Tính nhiệt độ ngoài trời trung bình 30 ngày (°C) từ YAML + CSV thời tiết thật (có cache)."""
+    w_stem = Path(weather_name).stem if weather_name.endswith(".yaml") else Path(weather_name).name
+    if w_stem in _WEATHER_TEMP_CACHE:
+        return _WEATHER_TEMP_CACHE[w_stem]
+
+    y_path = WEATHER_DIR / f"{w_stem}.yaml"
+    if not y_path.exists():
+        fallback = 10.0 if any(tok in w_stem for tok in COLD_TOKENS) else 28.0
+        _WEATHER_TEMP_CACHE[w_stem] = fallback
+        return fallback
+
+    cfg = yaml.safe_load(y_path.read_text(encoding="utf-8")) or {}
+    csv_rel = cfg.get("weather_csv", "")
+    csv_path = (WEATHER_DIR / csv_rel).resolve()
+    if not csv_path.exists():
+        fallback = 10.0 if any(tok in w_stem for tok in COLD_TOKENS) else 28.0
+        _WEATHER_TEMP_CACHE[w_stem] = fallback
+        return fallback
+
+    if csv_path not in _WEATHER_CSV_CACHE:
+        pts: list[tuple[str, float]] = []
+        with csv_path.open(encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            cols = reader.fieldnames or []
+            t_col = next((c for c in cols if "temp" in c.lower()), cols[1])
+            ts_col = next((c for c in cols if "time" in c.lower() or "date" in c.lower()), cols[0])
+            for row in reader:
+                pts.append((row[ts_col], float(row[t_col])))
+        _WEATHER_CSV_CACHE[csv_path] = pts
+
+    pts = _WEATHER_CSV_CACHE[csv_path]
+    if not pts:
+        fallback = 10.0 if any(tok in w_stem for tok in COLD_TOKENS) else 28.0
+        _WEATHER_TEMP_CACHE[w_stem] = fallback
+        return fallback
+
+    sd = str(cfg.get("start_timestamp", ""))
+    key = sd[:10].replace("-", "") + "-" + sd[11:16].replace(":", "")
+    idx0 = 0
+    if len(key) >= 11:
+        for i, (ts_s, _) in enumerate(pts):
+            if ts_s.startswith(key[:11]):
+                idx0 = i
+                break
+
+    n_pts = len(pts)
+    win = [pts[(idx0 + j) % n_pts][1] for j in range(min(720, n_pts))]
+    mean_t = sum(win) / max(1, len(win))
+    if mean_t > 150.0:
+        mean_t -= 273.15
+    _WEATHER_TEMP_CACHE[w_stem] = float(mean_t)
+    return float(mean_t)
+
+
+def climate_bucket(scen: Path | str) -> str:
+    """Phân loại khí hậu thật theo OAT trung bình 30 ngày: 'cold' (<15C), 'hot' (>=25C), 'mild'."""
+    mean_c = weather_mean_temp_c(Path(scen).name)
+    if mean_c < 15.0:
+        return "cold"
+    if mean_c >= 25.0:
+        return "hot"
+    return "mild"
 
 
 def scenario_dir(building: str, weather: str) -> Path:
@@ -184,10 +255,10 @@ def build_split(use_generated: bool = True) -> dict[str, list[Path]]:
         n_core = len(val_pairs)  # 8 kịch bản như phiên 1 (so sánh được với log cũ)
         for b, w in zip(g_val, VAL_GEN_EXTREME):
             val_pairs.append((b, w))
-    else:
-        n_core = len(val_pairs)
         for k, b in enumerate(g_test):
             test_pairs.extend((b, f"{c}_{TEST_STRIPS[c][k % 2]}") for c in CITIES)
+    else:
+        n_core = len(val_pairs)
 
     return {
         "train": [scenario_dir(b, w) for b, w in train_pairs],
@@ -212,4 +283,4 @@ def short_key(scen: Path | str) -> str:
 
 
 def is_cold(scen: Path | str) -> bool:
-    return any(tok in Path(scen).name for tok in COLD_TOKENS)
+    return weather_mean_temp_c(Path(scen).name) < 15.0
