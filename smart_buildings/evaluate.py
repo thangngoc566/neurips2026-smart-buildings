@@ -46,6 +46,7 @@ from smart_buildings.baselines.pid import PIDPolicy
 from smart_buildings.baselines.pid_plus import PIDWaterResetPolicy
 from smart_buildings.baselines.transfer_policy import TransferPolicy
 from smart_buildings.baselines.team_v1 import TeamV1Policy
+from smart_buildings.baselines.team_v2 import TeamV2Policy
 from smart_buildings.baselines.team_gnn import TeamGNNPolicy
 
 # Gin registration imports. These are intentionally kept even if not directly
@@ -93,6 +94,7 @@ from smart_buildings.smart_control.utils.scenario_generator import (
 POLICY_MAP: dict[str, type[Any]] = {
     "transfer": TransferPolicy,
     "team_v1": TeamV1Policy,
+    "team_v2": TeamV2Policy,
     "team_gnn": TeamGNNPolicy,
     # The baseline set.
     "bang_bang": BangBangPolicy,

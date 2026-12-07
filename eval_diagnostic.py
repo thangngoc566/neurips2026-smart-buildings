@@ -431,6 +431,13 @@ def _run_diag_job(
 
     if kind == "teamv1":
         base_policy = TeamV1Policy(meta, action_spec)
+    elif kind == "teamv2":
+        from smart_buildings.baselines.team_v2 import TeamV2Params, TeamV2Policy
+        p_obj = None
+        if ckpt_path and Path(ckpt_path).is_file():
+            import json
+            p_obj = TeamV2Params.from_dict(json.loads(Path(ckpt_path).read_text(encoding="utf-8")))
+        base_policy = TeamV2Policy(meta, action_spec, params=p_obj)
     elif kind == "fixed":
         base_policy = FixedSetpointPolicy(meta, action_spec)
     elif kind == "v2":
@@ -468,6 +475,12 @@ def _run_diag_job(
     comfort_sum = 0.0
     energy_sum = 0.0
     carbon_sum = 0.0
+    unocc_mae_sum = 0.0
+    occ_comfort_sum = 0.0
+    fan_w_sum = 0.0
+    ac_w_sum = 0.0
+    pump_w_sum = 0.0
+    gas_w_sum = 0.0
     max_comp_err = 0.0
     scored = 0
 
@@ -494,7 +507,7 @@ def _run_diag_job(
         is_scored = t >= warmup_steps
         b_act = base_policy.get_action(obs)
 
-        if kind in ("teamv1", "fixed"):
+        if kind in ("teamv1", "teamv2", "fixed"):
             env_act = b_act
         elif kind == "v2":
             graph = extractor.extract(obs)
@@ -658,7 +671,7 @@ def _run_diag_job(
         next_obs, r, term, trunc, _ = env.step(env_act)
         if is_scored:
             tot_r += float(r)
-            _, resp = env.get_reward_info_and_response()
+            r_info, resp = env.get_reward_info_and_response()
             w_sum = resp.productivity_weight + resp.energy_cost_weight + resp.carbon_emission_weight
             if w_sum > 0.0:
                 c_step = (-resp.normalized_productivity_regret * resp.productivity_weight) / w_sum
@@ -669,6 +682,19 @@ def _run_diag_job(
             comfort_sum += c_step
             energy_sum += e_step
             carbon_sum += cb_step
+            if resp.total_occupancy <= 0.0:
+                unocc_mae_sum += abs(float(r))
+            else:
+                occ_comfort_sum += c_step
+            for ah in r_info.air_handler_reward_infos.values():
+                fan_w_sum += float(ah.blower_electrical_energy_rate)
+                ac_w_sum += abs(float(ah.air_conditioning_electrical_energy_rate))
+            for b in r_info.boiler_reward_infos.values():
+                pump_w_sum += float(b.pump_electrical_energy_rate)
+                gas_w_sum += max(0.0, float(b.natural_gas_heating_energy_rate))
+            for hp in r_info.heat_pump_reward_infos.values():
+                pump_w_sum += abs(float(hp.pump_electrical_energy_rate))
+                ac_w_sum += abs(float(hp.electricity_heating_energy_rate))
             max_comp_err = max(max_comp_err, abs((-float(r)) - (c_step + e_step + cb_step)))
             scored += 1
 
@@ -686,6 +712,12 @@ def _run_diag_job(
         "comfort": comfort_sum / n,
         "energy": energy_sum / n,
         "carbon": carbon_sum / n,
+        "unocc_mae": unocc_mae_sum / n,
+        "occ_comfort": occ_comfort_sum / n,
+        "fan_kw": fan_w_sum / (1000.0 * n),
+        "ac_kw": ac_w_sum / (1000.0 * n),
+        "pump_kw": pump_w_sum / (1000.0 * n),
+        "gas_kw": gas_w_sum / (1000.0 * n),
         "max_comp_err": max_comp_err,
         "steps": scored,
         "ahu_off_flips": ahu_off_flips,
@@ -733,7 +765,7 @@ def _resolve_scenarios(preset: str, custom: list[str] | None) -> list[Path]:
         return [SHIPPED_DIR / k for k in HEAVY_KEYS]
     if preset == "heavy4":
         return [SHIPPED_DIR / k for k in HEAVY4_KEYS]
-    if preset == "shipped30":
+    if preset in ("shipped30", "train30"):
         return sorted(
             d
             for b_dir in sorted(SHIPPED_DIR.glob("building_train_*"))
@@ -762,7 +794,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument(
         "--preset",
-        choices=["heavy", "heavy4", "val", "test", "shipped30"],
+        choices=["heavy", "heavy4", "val", "test", "shipped30", "train30"],
         default="heavy",
         help="Nhóm kịch bản cần chẩn đoán",
     )
@@ -772,6 +804,8 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=None, help="Ghi đè số bước chấm (thay cho --days)")
     ap.add_argument("--workers", type=int, default=4, help="Số tiến trình CPU song song (máy 8GB dùng 2)")
     ap.add_argument("--include-fixed", action=argparse.BooleanOptionalAction, default=True, help="Chấm kèm fixed_setpoint")
+    ap.add_argument("--include-v2", action=argparse.BooleanOptionalAction, default=True, help="Chấm kèm TeamV2 vật lý")
+    ap.add_argument("--v2-params-json", type=Path, default=None, help="File JSON siêu tham số cho TeamV2 (tùy chọn)")
     ap.add_argument("--v2-ckpt", type=Path, default=None, help="Đường dẫn checkpoint v2 (e.g. checkpoints/v2_05116.pt)")
     ap.add_argument("--ckpts", type=Path, nargs="*", default=[], help="Các checkpoint v4.1/v4.2/v4.3/v4.3b cần so sánh")
     ap.add_argument("--guard", choices=["ckpt", "on", "off"], default="ckpt", help="Rào an toàn 2 chiều Bật/Tắt")
@@ -797,6 +831,8 @@ def main() -> None:
     if args.include_fixed:
         policies.append(("fixed_setpoint", "fixed", ""))
     policies.append(("TeamV1", "teamv1", ""))
+    if args.include_v2:
+        policies.append(("TeamV2", "teamv2", str(args.v2_params_json) if args.v2_params_json else ""))
     if args.v2_ckpt is not None:
         policies.append((args.v2_ckpt.name, "v2", str(args.v2_ckpt)))
     ckpt_names = [c.name for c in args.ckpts]
@@ -895,6 +931,28 @@ def main() -> None:
                 f"Comfort={r['comfort']:.5f}  Energy={r['energy']:.5f}  Carbon={r['carbon']:.5f}"
             )
 
+    # Bảng 2B: Phân rã sâu lúc Không người vs Có người & Công suất thiết bị (kW)
+    print("\n=== BẢNG 2B: CHI PHÍ KHÔNG NGƯỜI vs CÓ NGƯỜI & CÔNG SUẤT THIẾT BỊ (kW TB) ===")
+    for k in scen_keys:
+        print(f"  [{k}]")
+        for lab in labels:
+            r = records[(lab, k)]
+            print(
+                f"    {lab:<18} UnoccMAE={r['unocc_mae']:.5f}  OccComf={r['occ_comfort']:.5f} | "
+                f"Fan={r['fan_kw']:5.2f}kW AC={r['ac_kw']:5.2f}kW Pump={r['pump_kw']:4.2f}kW Gas={r['gas_kw']:6.2f}kW"
+            )
+    print("  [TRUNG BÌNH TẤT CẢ KỊCH BẢN]")
+    for lab in labels:
+        recs = [records[(lab, k)] for k in scen_keys]
+        print(
+            f"    {lab:<18} UnoccMAE={np.mean([x['unocc_mae'] for x in recs]):.5f}  "
+            f"OccComf={np.mean([x['occ_comfort'] for x in recs]):.5f} | "
+            f"Fan={np.mean([x['fan_kw'] for x in recs]):5.2f}kW "
+            f"AC={np.mean([x['ac_kw'] for x in recs]):5.2f}kW "
+            f"Pump={np.mean([x['pump_kw'] for x in recs]):4.2f}kW "
+            f"Gas={np.mean([x['gas_kw'] for x in recs]):6.2f}kW"
+        )
+
     # Bảng 3: Kiểm đếm lật công tắc & biên độ hành động Continuous
     ai_labels = [lab for lab, kind, _ in policies if kind in ("v2", "v4")]
     if ai_labels:
@@ -929,6 +987,12 @@ def main() -> None:
         "comfort",
         "energy",
         "carbon",
+        "unocc_mae",
+        "occ_comfort",
+        "fan_kw",
+        "ac_kw",
+        "pump_kw",
+        "gas_kw",
         "max_comp_err",
         "steps",
         "ahu_off_flips",
