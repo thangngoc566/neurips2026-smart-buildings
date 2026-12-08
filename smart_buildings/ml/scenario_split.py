@@ -17,6 +17,7 @@ Mọi thứ cố định theo seed -> Kaggle và máy cá nhân sinh ra y hệt 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import csv
 import hashlib
@@ -284,3 +285,77 @@ def short_key(scen: Path | str) -> str:
 
 def is_cold(scen: Path | str) -> bool:
     return weather_mean_temp_c(Path(scen).name) < 15.0
+
+
+CALIB12_PAIRS: list[tuple[str, str]] = [
+    # Rét sâu (< -10C): 2/12
+    ("building_0511", "fairbanks_1"),   # -21.4C (tường thoát nhiệt cao ext_k=0.37)
+    ("building_0510", "fairbanks_8"),   # -10.6C (tòa 3 tầng lớn)
+    # Lạnh vừa (-5..+10C): 2/12
+    ("building_0511", "denver_1"),      # -0.9C (dải Test ẩn)
+    ("building_0509", "denver_2"),      # +5.0C
+    # Ôn hòa (+10..+24C): 3/12
+    ("building_0513", "fairbanks_4"),   # +12.5C
+    ("building_0509", "denver_4"),      # +18.6C (dải Test ẩn)
+    ("building_0513", "phoenix_7"),     # +23.3C (dải Test ẩn)
+    # Nóng / Nhiệt đới (+25..+30C): 3/12
+    ("building_0510", "atlanta_5"),     # +27.0C (tòa 3 tầng lớn)
+    ("building_0511", "singapore_4"),   # +28.7C
+    ("building_0513", "singapore_5"),   # +28.4C (dải Test ẩn)
+    # Nóng cực đoan (> +33C): 2/12
+    ("building_0510", "phoenix_4"),     # +34.4C (tòa 3 tầng lớn)
+    ("building_0511", "phoenix_5"),     # +36.8C
+]
+
+KNOWN_LB_SCORES: dict[str, float] = {
+    "TeamV1": 0.05902,
+    "residual_gnn.pt": 0.05735,
+    "v4_iter405.pt": 0.05328,
+    "v2_05116.pt": 0.05116,
+}
+
+
+def calib12_scenarios() -> list[Path]:
+    """Bộ kiểm định 12 kịch bản held-out cân bằng 5 tầng khí hậu sát phân bố LB thật."""
+    ensure_generated_buildings(N_GEN_TRAIN + N_GEN_VAL + N_GEN_TEST)
+    return [scenario_dir(b, w) for b, w in CALIB12_PAIRS]
+
+
+def _avg_ranks(vals) -> "np.ndarray":
+    import numpy as np
+
+    order = np.argsort(vals, kind="mergesort")
+    ranks = np.empty(len(vals), dtype=np.float64)
+    i = 0
+    while i < len(vals):
+        j = i + 1
+        while j < len(vals) and vals[order[j]] == vals[order[i]]:
+            j += 1
+        ranks[order[i:j]] = 0.5 * (i + j - 1) + 1.0
+        i = j
+    return ranks
+
+
+def lb_correlation_lines(mean_by_label: Mapping[str, float]) -> list[str]:
+    """Tính Spearman/Pearson giữa CV trung bình và các mốc LB Kaggle thật (khi >= 3 mốc)."""
+    import numpy as np
+
+    matched: list[tuple[str, float, float]] = []
+    for lab, cv_val in mean_by_label.items():
+        key = lab if lab in KNOWN_LB_SCORES else Path(lab).name
+        if key in KNOWN_LB_SCORES:
+            matched.append((lab, float(cv_val), KNOWN_LB_SCORES[key]))
+    if len(matched) < 3:
+        return []
+    cv_arr = np.array([m[1] for m in matched], dtype=np.float64)
+    lb_arr = np.array([m[2] for m in matched], dtype=np.float64)
+    if np.std(cv_arr) < 1e-12 or np.std(lb_arr) < 1e-12:
+        return []
+    pearson = float(np.corrcoef(cv_arr, lb_arr)[0, 1])
+    spearman = float(np.corrcoef(_avg_ranks(cv_arr), _avg_ranks(lb_arr))[0, 1])
+    pairs_str = ", ".join(f"{name}: CV={cv:.5f}/LB={lb:.5f}" for name, cv, lb in matched)
+    return [
+        f"\n=== ĐỐI CHIẾU THƯỚC ĐO VỚI KAGGLE LB THẬT ({len(matched)} mốc) ===",
+        f"  {pairs_str}",
+        f"  Tương quan CV vs LB: Spearman = {spearman:+.4f} | Pearson = {pearson:+.4f}",
+    ]

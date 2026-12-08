@@ -1,16 +1,20 @@
 """Bộ điều khiển vật lý tối ưu thế hệ 2 (TeamV2Policy) cho Smart Buildings.
 
-Khắc phục triệt để 4 nguyên nhân gây lãng phí ở các baseline/PPO đời trước:
-1. Tắt sạch toàn bộ AHU + Bơm + Hạ nước nóng về 310 K (để Burner = 0 W) khi
-   tòa nhà không có người (ban đêm, cuối tuần, ngày lễ tự phát hiện) và chỉ
-   pre-heat / pre-cool vừa đủ thời gian trước 6h sáng ngày thường.
-2. Điều khiển dự báo 1 bước (T_pred = T + k*dT) + biên an toàn thích nghi theo OAT
-   theo từng cụm phòng xấu nhất (không bỏ rơi phòng cực trị như TeamV1 dùng mean).
-3. ASHRAE Trim & Respond: giữ áp suất tĩnh quạt ở sàn 200 Pa (-1.0) và mở van VAV
-   trước để tiết kiệm điện quạt (P_fan ~ damper * P^(3/2)); chỉ tăng áp suất khi
-   nhu cầu nhiệt/lạnh thực sự vượt ngưỡng. Tương tự cho áp suất bơm nước nóng.
-4. Economizer hòa vốn vật lý theo áp suất quạt + miễn phí sưởi gió ngoài khi trời ấm,
-   hạ nhiệt độ nước nóng thích nghi theo tải & xả nhiệt cuối giờ (Evening Harvest).
+Nguyên lý cốt lõi (ổn định theo độ trễ tác động 5 phút của Simulator):
+1. Tắt sạch toàn bộ AHU + Bơm + Hạ nước nóng về 310 K (Burner = 0 W) khi tòa
+   nhà không có người (ban đêm, cuối tuần, ngày lễ tự phát hiện), giữ khóa
+   chốt `pre-heat`/`pre-cool` vừa đủ trước giờ mở cửa ngày thường và vá trễ
+   1 bước của cảm biến dải nhiệt lúc 6h sáng.
+2. Điều khiển tỷ lệ không tích phân lệch pha (gain-bounded, dịch biên mục tiêu
+   vào trong dải thoải mái [294, 297] K) với rào vật lý cứng:
+   - Làm mát ưu tiên mở damper phòng nóng (`damper_cool_full_k = 1.35 K`) kết
+     hợp SAT dịu có sàn bảo vệ (`>= 287.5 K`, `lo_ref - 4.5 K`, `t_min - 5.5 K`)
+     và khóa tuyệt đối lò hơi/reheat khi trời nóng (`oat_k > 289 K`) trừ sự cố
+     quá lạnh khẩn cấp (`< lo_z - 2.5 K`).
+   - Sưởi ưu tiên tách nhóm, giới hạn áp quạt theo tải trung bình/cực đại và
+     reset nhiệt độ/áp suất nước nóng theo nhu cầu thực tế.
+3. Economizer hòa vốn vật lý theo áp suất quạt + miễn phí sưởi gió ngoài khi
+   trời ấm hơn trong nhà + Evening Harvest xả nhiệt bồn cuối ngày.
 """
 
 from __future__ import annotations
@@ -28,33 +32,46 @@ _ECON_K_PER_PA = 0.00322
 
 @dataclass
 class TeamV2Params:
-    """Siêu tham số vật lý của TeamV2Policy (hỗ trợ lưu/nạp JSON để tune thêm)."""
+    """Siêu tham số vật lý ổn định của TeamV2Policy (hỗ trợ JSON tune)."""
 
-    margin_low_base: float = 0.45
-    margin_low_cold: float = 0.60
-    margin_low_warm: float = 0.25
-    margin_high_base: float = 0.45
-    margin_high_hot: float = 0.60
-    margin_high_cold: float = 0.25
-    pred_lead_steps: float = 0.75
-    ahu_off_hyst_k: float = 0.15
-    damper_heat_full_k: float = 0.90
-    reheat_full_k: float = 1.00
-    damper_cool_full_k: float = 1.00
-    press_start_k: float = 1.20
-    press_span_k: float = 3.50
+    margin_low_cold: float = 0.90
+    margin_low_warm: float = 0.05
+    margin_high_hot: float = 0.90
+    margin_high_cold: float = 0.15
+    pre_margin_low: float = 0.40
+    pre_margin_high: float = 0.55
+    damper_heat_full_k: float = 3.20
+    reheat_full_k: float = 3.20
+    damper_cool_full_k: float = 1.35
+    damper_mix_cool_full_k: float = 3.00
+    sat_cool_offset_k: float = 0.80
+    sat_cool_gain: float = 2.30
+    sat_cool_floor_k: float = 287.5
+    sat_pre_floor_k: float = 289.5
+    sat_max_drop_below_min_zone_k: float = 5.50
+    press_start_cool_k: float = 0.85
+    press_span_cool_k: float = 3.60
+    pre_press_cool_max_pa: float = 600.0
+    cool_press_max_pa: float = 1050.0
+    press_start_heat_k: float = 0.50
+    press_span_heat_k: float = 3.50
+    pre_press_heat_max_pa: float = 650.0
+    heat_press_max_pa: float = 1000.0
+    heat_press_emerg_pa: float = 1600.0
+    hot_no_heat_oat_k: float = 289.0
+    hot_emerg_cold_k: float = 2.50
     econ_margin_k: float = 0.30
     free_heat_margin_k: float = 2.00
-    water_temp_min_heat_k: float = 318.0
-    water_temp_max_heat_k: float = 348.0
-    water_temp_full_k: float = 2.50
+    water_temp_min_heat_k: float = 314.0
+    water_temp_max_heat_k: float = 346.0
+    water_temp_full_k: float = 3.50
     water_dp_min_bar: float = 2.50
-    water_dp_max_bar: float = 16.00
-    water_dp_full_k: float = 3.00
+    water_dp_max_bar: float = 14.00
+    water_dp_full_k: float = 3.50
     holiday_detect_steps: int = 12
     evening_harvest_hours: float = 0.75
-    preheat_max_mins: float = 240.0
-    precool_max_mins: float = 90.0
+    preheat_max_mins: float = 180.0
+    precool_max_mins: float = 105.0
     boiler_prewarm_lead_mins: float = 25.0
 
     @classmethod
@@ -69,7 +86,7 @@ class TeamV2Params:
 
 
 class TeamV2Policy:
-    """Bộ điều khiển vật lý thuần NumPy tối ưu hóa theo đúng cơ chế chấm điểm BTC."""
+    """Bộ điều khiển vật lý thuần NumPy ổn định & tối ưu theo đúng hàm thưởng BTC."""
 
     name = "team_v2"
 
@@ -236,8 +253,9 @@ class TeamV2Policy:
         return ang / (2.0 * math.pi)
 
     def reset(self) -> None:
-        self._prev_zone_temps: np.ndarray | None = None
         self._ahu_active = np.zeros(self.n_ahu, dtype=bool)
+        self._pre_woke = np.zeros(self.n_ahu, dtype=bool)
+        self._ahu_mode = ["off"] * self.n_ahu
         self._seen_occ_today = False
         self._cmode_no_occ_steps = 0
         self._was_cmode = False
@@ -290,20 +308,15 @@ class TeamV2Policy:
     def _adaptive_margins(self, oat_k: float, is_pre: bool) -> tuple[float, float]:
         p = self.params
         if is_pre:
-            return 0.25, 0.25
+            return p.pre_margin_low, p.pre_margin_high
         oat_c = oat_k - 273.15
-        if oat_c <= 5.0:
-            m_lo, m_hi = p.margin_low_cold, p.margin_high_cold
-        elif oat_c <= 17.5:
-            w = (oat_c - 5.0) / 12.5
-            m_lo = (1.0 - w) * p.margin_low_cold + w * p.margin_low_base
-            m_hi = (1.0 - w) * p.margin_high_cold + w * p.margin_high_base
-        elif oat_c < 28.0:
-            w = (oat_c - 17.5) / 10.5
-            m_lo = (1.0 - w) * p.margin_low_base + w * p.margin_low_warm
-            m_hi = (1.0 - w) * p.margin_high_base + w * p.margin_high_hot
-        else:
-            m_lo, m_hi = p.margin_low_warm, p.margin_high_hot
+        if oat_c <= 10.0:
+            return float(p.margin_low_cold), float(p.margin_high_cold)
+        if oat_c >= 22.0:
+            return float(p.margin_low_warm), float(p.margin_high_hot)
+        w = (oat_c - 10.0) / 12.0
+        m_lo = (1.0 - w) * p.margin_low_cold + w * p.margin_low_warm
+        m_hi = (1.0 - w) * p.margin_high_cold + w * p.margin_high_hot
         return float(m_lo), float(m_hi)
 
     def _read_zone_bands(self, obs: np.ndarray, is_pre: bool) -> tuple[np.ndarray, np.ndarray]:
@@ -322,6 +335,9 @@ class TeamV2Policy:
             raw_hi = obs[np.maximum(0, self.zone_csp_idx)]
             ok_hi = valid_hi & np.isfinite(raw_hi) & (raw_hi > 150.0) & (raw_hi < 400.0)
             hi[ok_hi] = raw_hi[ok_hi]
+        # Vá lag 1 bước lúc 6:00 AM khi cảm biến setpoint vẫn đang giữ dải eco (289, 298)
+        lo = np.maximum(lo, lo_def)
+        hi = np.minimum(hi, hi_def)
         inv = hi <= lo + 0.2
         if np.any(inv):
             lo[inv] = lo_def
@@ -331,13 +347,15 @@ class TeamV2Policy:
     def _full_off_action(self) -> dict[str, np.ndarray]:
         continuous = np.full(self.n_continuous, -1.0, dtype=np.float32)
         for idx in self.temp_indices:
-            continuous[idx] = 1.0  # 305 K -> không bao giờ kích máy lạnh chiller khi tắt
+            continuous[idx] = 1.0  # 305 K -> Chiller = 0 W khi tắt
         for idx in self.recirc_indices:
-            continuous[idx] = 1.0  # giữ tối đa gió hồi
+            continuous[idx] = 1.0
         discrete = np.zeros(self.n_discrete, dtype=np.int32)
         return {"continuous_action": continuous, "discrete_action": discrete}
 
-    def _set_ahu_off(self, ctrl: dict[str, Any], continuous: np.ndarray, discrete: np.ndarray) -> None:
+    def _set_ahu_off(self, k: int, ctrl: dict[str, Any], continuous: np.ndarray, discrete: np.ndarray) -> None:
+        self._ahu_active[k] = False
+        self._ahu_mode[k] = "off"
         discrete[ctrl["run_discrete_idx"]] = 0
         continuous[ctrl["temp_idx"]] = 1.0
         if ctrl["pressure_idx"] is not None:
@@ -363,9 +381,11 @@ class TeamV2Policy:
             self._last_dow = dow
             self._seen_occ_today = False
             self._cmode_no_occ_steps = 0
+            self._pre_woke[:] = False
         if cmode_now and not self._was_cmode:
             self._seen_occ_today = False
             self._cmode_no_occ_steps = 0
+            self._pre_woke[:] = False
         self._was_cmode = cmode_now
 
         if is_occ:
@@ -374,18 +394,10 @@ class TeamV2Policy:
         elif cmode_now and not self._seen_occ_today:
             self._cmode_no_occ_steps += 1
 
-        # Cập nhật nhiệt độ phòng & đạo hàm 1 bước dù ở chế độ tắt (tránh vọt dT khi bật lại)
         if self.n_zones > 0:
             t_zones = obs[self.zone_obs_idx] * self.zone_t_std + self.zone_t_mean
-            if self._prev_zone_temps is None:
-                z_dt = np.zeros_like(t_zones)
-            else:
-                z_dt = np.clip(t_zones - self._prev_zone_temps, -1.5, 1.5)
-            self._prev_zone_temps = t_zones.copy()
-            t_pred = t_zones + p.pred_lead_steps * z_dt
         else:
             t_zones = np.empty(0, dtype=np.float32)
-            t_pred = np.empty(0, dtype=np.float32)
 
         mins_to_start = 1e6
         if not cmode_now and dow < 5 and hod_float < float(self.morning_start_hour):
@@ -393,7 +405,6 @@ class TeamV2Policy:
         elif cmode_soon and not cmode_now:
             mins_to_start = 60.0
 
-        # Xác định chế độ vận hành
         max_pre_window = max(p.preheat_max_mins, p.precool_max_mins)
         if is_occ:
             op_mode = "OCCUPIED"
@@ -406,20 +417,22 @@ class TeamV2Policy:
 
         if op_mode == "IDLE_OFF":
             self._ahu_active[:] = False
+            self._pre_woke[:] = False
+            self._ahu_mode = ["off"] * self.n_ahu
             return self._full_off_action()
 
         is_pre = op_mode == "PRE_CONDITION"
         lo_z, hi_z = self._read_zone_bands(obs, is_pre=is_pre)
         m_lo, m_hi = self._adaptive_margins(oat_k, is_pre=is_pre)
-        target_lo = np.minimum(lo_z + m_lo, 0.5 * (lo_z + hi_z) - 0.1)
-        target_hi = np.maximum(hi_z - m_hi, 0.5 * (lo_z + hi_z) + 0.1)
+        target_lo = np.minimum(lo_z + m_lo, 0.5 * (lo_z + hi_z) - 0.15)
+        target_hi = np.maximum(hi_z - m_hi, 0.5 * (lo_z + hi_z) + 0.15)
 
-        heat_need = np.maximum(0.0, target_lo - t_pred)
-        cool_need = np.maximum(0.0, t_pred - target_hi)
+        heat_need = np.maximum(0.0, target_lo - t_zones)
+        cool_need = np.maximum(0.0, t_zones - target_hi)
         raw_cold = np.maximum(0.0, lo_z - t_zones)
 
-        heat_rate = max(0.035, 0.085 - 0.0012 * max(0.0, 290.0 - oat_k))
-        cool_rate = max(0.045, 0.095 - 0.0012 * max(0.0, oat_k - 295.0))
+        heat_rate = max(0.040, 0.095 - 0.0012 * max(0.0, 290.0 - oat_k))
+        cool_rate = max(0.040, 0.080 - 0.0010 * max(0.0, oat_k - 295.0))
 
         continuous = np.full(self.n_continuous, -1.0, dtype=np.float32)
         discrete = np.zeros(self.n_discrete, dtype=np.int32)
@@ -431,102 +444,95 @@ class TeamV2Policy:
         for k, ctrl in enumerate(self.ahus):
             z_idxs = ctrl["zone_indices"]
             if len(z_idxs) == 0:
-                self._ahu_active[k] = False
-                self._set_ahu_off(ctrl, continuous, discrete)
+                self._set_ahu_off(k, ctrl, continuous, discrete)
                 continue
 
             h_arr = heat_need[z_idxs]
             c_arr = cool_need[z_idxs]
             max_h = float(np.max(h_arr))
+            mean_h = float(np.mean(h_arr))
             max_c = float(np.max(c_arr))
-            t_ret = float(np.mean(t_zones[z_idxs]))
+            t_z_ahu = t_zones[z_idxs]
+            t_ret = float(np.mean(t_z_ahu))
+            t_min_ahu = float(np.min(t_z_ahu))
+            hi_ref = float(np.mean(target_hi[z_idxs]))
+            lo_ref = float(np.mean(lo_z[z_idxs]))
+            raw_cold_ahu = float(np.max(raw_cold[z_idxs]))
+
+            # Khóa tuyệt đối nhánh sưởi khi trời nóng trừ sự cố quá lạnh khẩn cấp
+            eff_max_h = 0.0 if (oat_k > p.hot_no_heat_oat_k and raw_cold_ahu < p.hot_emerg_cold_k) else max_h
 
             if is_pre:
-                need_h_mins = min(p.preheat_max_mins, max_h / heat_rate + 10.0) if max_h > 0.05 else 0.0
-                need_c_mins = min(p.precool_max_mins, max_c / cool_rate + 8.0) if max_c > 0.05 else 0.0
-                ahu_on = (max_h > 0.02 and mins_to_start <= need_h_mins) or (
+                need_h_mins = min(p.preheat_max_mins, eff_max_h / heat_rate + 8.0) if eff_max_h > 0.05 else 0.0
+                need_c_mins = min(p.precool_max_mins, max_c / cool_rate + 10.0) if max_c > 0.05 else 0.0
+                if (eff_max_h > 0.02 and mins_to_start <= need_h_mins) or (
                     max_c > 0.02 and mins_to_start <= need_c_mins
-                )
+                ):
+                    self._pre_woke[k] = True
+                # Giữ chốt đã bật tới sát giờ mở cửa (tránh lật tắt liên tục khi phòng vừa nhích ấm/mát)
+                ahu_on = bool(self._pre_woke[k] and (eff_max_h > 0.0 or max_c > 0.0))
                 if (
                     not ahu_on
-                    and max_h > 0.8
+                    and eff_max_h > 1.2
+                    and oat_k < 285.0
                     and mins_to_start <= (need_h_mins + p.boiler_prewarm_lead_mins)
                     and t_water_k < 332.0
                 ):
                     boiler_prewarm_only = True
             else:
-                if max_h > 0.0 or max_c > 0.0:
-                    ahu_on = True
-                elif self._ahu_active[k]:
-                    # Trễ cắt máy nhẹ 0.15K bên trong target để tránh bật/tắt liên tục
-                    near_lo = float(np.max(target_lo[z_idxs] + p.ahu_off_hyst_k - t_pred[z_idxs])) > 0.0
-                    near_hi = float(np.max(t_pred[z_idxs] - (target_hi[z_idxs] - p.ahu_off_hyst_k))) > 0.0
-                    ahu_on = near_lo or near_hi
-                else:
-                    ahu_on = False
+                self._pre_woke[k] = False
+                ahu_on = (eff_max_h > 0.0) or (max_c > 0.0)
 
-            self._ahu_active[k] = ahu_on
             if not ahu_on:
-                self._set_ahu_off(ctrl, continuous, discrete)
+                self._set_ahu_off(k, ctrl, continuous, discrete)
                 continue
 
+            self._ahu_active[k] = True
             discrete[ctrl["run_discrete_idx"]] = 1
 
-            is_heating_dom = max_h > 0.0 and max_c == 0.0
-            is_cooling_dom = max_c > 0.0 and max_h == 0.0
+            if oat_k > p.hot_no_heat_oat_k and raw_cold_ahu < p.hot_emerg_cold_k:
+                is_heating_dom = False
+            elif oat_k < 285.0 and eff_max_h > 0.0:
+                is_heating_dom = True
+            else:
+                is_heating_dom = eff_max_h > 0.0 and eff_max_h >= max_c
 
-            if is_heating_dom or (max_h == 0.0 and max_c == 0.0 and oat_k < t_ret):
-                # NHÁNH SƯỞI THUẦN: không chạy chiller (SAT = +1.0), giữ áp quạt thấp trước
-                sat_act = 1.0
-                if oat_k > t_ret + p.free_heat_margin_k:
-                    recirc_act = -1.0  # Trời ấm hơn trong nhà -> lấy gió ngoài sưởi miễn phí
-                else:
-                    recirc_act = 1.0
-                need_press_k = max_h
-                if is_pre and max_h > 0.5:
-                    # Nếu sát giờ mở cửa mà phòng còn thiếu nhiều K -> cho phép tăng áp để kéo kịp
-                    req_rate = max_h / max(5.0, mins_to_start)
-                    if req_rate > 0.055:
-                        need_press_k = max(need_press_k, p.press_start_k + 0.5 * min(1.0, (req_rate - 0.055) / 0.06) * p.press_span_k)
-                p_frac = float(np.clip((need_press_k - p.press_start_k) / max(0.1, p.press_span_k), 0.0, 1.0))
-                p_act = -1.0 if p_frac <= 0.0 else (-0.8 + 1.8 * p_frac)
-                p_pa = self.press_bounds[0] + (p_act + 1.0) * 0.5 * (self.press_bounds[1] - self.press_bounds[0])
-
-            elif is_cooling_dom or (max_h == 0.0 and max_c == 0.0):
-                # NHÁNH LÀM MÁT THUẦN: áp thấp + chiller lạnh sâu giảm lưu lượng gió (giảm fan P^(3/2))
-                need_press_k = max_c
-                if is_pre and max_c > 0.5:
-                    req_rate = max_c / max(5.0, mins_to_start)
-                    if req_rate > 0.065:
-                        need_press_k = max(need_press_k, p.press_start_k + 0.5 * min(1.0, (req_rate - 0.065) / 0.06) * p.press_span_k)
-                p_frac = float(np.clip((need_press_k - p.press_start_k) / max(0.1, p.press_span_k), 0.0, 1.0))
-                p_act = -1.0 if p_frac <= 0.0 else (-0.8 + 1.8 * p_frac)
-                p_pa = max(200.0, self.press_bounds[0] + (p_act + 1.0) * 0.5 * (self.press_bounds[1] - self.press_bounds[0]))
-
-                breakeven = p_pa * _ECON_K_PER_PA + p.econ_margin_k
-                if max_c <= 0.25:
-                    target_sat = 289.0 - 16.0 * max_c  # 289 K -> 285 K mượt ở biên trên
-                else:
-                    target_sat = self.sat_bounds[0]
-
-                if oat_k < t_ret - breakeven and (t_ret - oat_k) > 0.5:
-                    # Economizer hòa vốn vật lý
-                    f_oa = float(np.clip((t_ret - target_sat) / (t_ret - oat_k), 0.0, 1.0))
-                    recirc_val = 1.0 - f_oa
-                    recirc_act = self._norm_action(recirc_val, self.recirc_bounds[0], self.recirc_bounds[1])
-                else:
-                    recirc_act = 1.0
-                sat_act = self._norm_action(target_sat, self.sat_bounds[0], self.sat_bounds[1])
+            if is_heating_dom:
+                self._ahu_mode[k] = "heat"
+                sat_act = 1.0  # 305 K -> tuyệt đối không chạy Chiller
+                recirc_act = -1.0 if oat_k > t_ret + p.free_heat_margin_k else 1.0
+                h_press = 0.60 * mean_h + 0.40 * max_h
+                p_frac = float(np.clip((h_press - p.press_start_heat_k) / max(0.1, p.press_span_heat_k), 0.0, 1.0))
+                p_act = -1.0 if p_frac <= 0.0 else (2.0 * p_frac - 1.0)
+                max_p_pa = (
+                    p.pre_press_heat_max_pa
+                    if is_pre
+                    else (p.heat_press_emerg_pa if raw_cold_ahu > 2.0 else p.heat_press_max_pa)
+                )
+                p_act = min(p_act, self._norm_action(max_p_pa, self.press_bounds[0], self.press_bounds[1]))
 
             else:
-                # NHÁNH HỖN HỢP (vừa có phòng lạnh vừa có phòng nóng trên cùng AHU)
-                need_k = max(max_h, max_c)
-                p_frac = float(np.clip((need_k - p.press_start_k) / max(0.1, p.press_span_k), 0.0, 1.0))
-                p_act = -1.0 if p_frac <= 0.0 else (-0.8 + 1.8 * p_frac)
-                p_pa = max(200.0, self.press_bounds[0] + (p_act + 1.0) * 0.5 * (self.press_bounds[1] - self.press_bounds[0]))
+                self._ahu_mode[k] = "cool"
+                p_frac = float(np.clip((max_c - p.press_start_cool_k) / max(0.1, p.press_span_cool_k), 0.0, 1.0))
+                p_act = 2.0 * p_frac - 1.0
+                max_p_pa = p.pre_press_cool_max_pa if is_pre else p.cool_press_max_pa
+                p_act = min(p_act, self._norm_action(max_p_pa, self.press_bounds[0], self.press_bounds[1]))
+                p_pa = max(
+                    200.0,
+                    self.press_bounds[0] + (p_act + 1.0) * 0.5 * (self.press_bounds[1] - self.press_bounds[0]),
+                )
 
-                hi_ref = float(np.mean(hi_z[z_idxs]))
-                target_sat = float(np.clip((hi_ref - 2.5) - 4.0 * max_c, self.sat_bounds[0], 295.0))
+                raw_sat = (hi_ref - p.sat_cool_offset_k) - p.sat_cool_gain * max_c
+                sat_floor = max(
+                    self.sat_bounds[0],
+                    p.sat_cool_floor_k,
+                    lo_ref - 4.5,
+                    t_min_ahu - p.sat_max_drop_below_min_zone_k,
+                )
+                if is_pre:
+                    sat_floor = max(sat_floor, p.sat_pre_floor_k)
+                target_sat = float(np.clip(raw_sat, sat_floor, hi_ref - 0.5))
+
                 breakeven = p_pa * _ECON_K_PER_PA + p.econ_margin_k
                 if oat_k < t_ret - breakeven and (t_ret - oat_k) > 0.5:
                     f_oa = float(np.clip((t_ret - target_sat) / (t_ret - oat_k), 0.0, 1.0))
@@ -541,22 +547,30 @@ class TeamV2Policy:
             if ctrl["recirc_idx"] is not None:
                 continuous[ctrl["recirc_idx"]] = float(recirc_act)
 
-            # Lệnh từng hộp VAV: chỉ mở van & damper ở phòng cần điều hòa
             for z_g in z_idxs:
                 hz = float(heat_need[z_g])
                 cz = float(cool_need[z_g])
-                if hz > 0.0 and hz >= cz:
-                    d_frac = float(np.clip(hz / max(0.1, p.damper_heat_full_k), 0.0, 1.0))
-                    r_frac = float(np.clip(hz / max(0.1, p.reheat_full_k), 0.0, 1.0))
-                    if r_frac > 0.01:
-                        any_reheat = True
-                        reheat_demands.append(hz)
-                elif cz > 0.0:
-                    d_frac = float(np.clip(cz / max(0.1, p.damper_cool_full_k), 0.0, 1.0))
-                    r_frac = 0.0
+                if is_heating_dom:
+                    if hz > 0.0:
+                        d_frac = float(np.clip(hz / max(0.1, p.damper_heat_full_k), 0.0, 1.0))
+                        allow_reh = (oat_k <= p.hot_no_heat_oat_k) or (float(raw_cold[z_g]) >= p.hot_emerg_cold_k)
+                        r_frac = float(np.clip(hz / max(0.1, p.reheat_full_k), 0.0, 1.0)) if allow_reh else 0.0
+                        if r_frac > 0.03:
+                            any_reheat = True
+                            reheat_demands.append(hz)
+                    elif cz > 0.0:
+                        d_frac = float(np.clip(cz / max(0.1, p.damper_mix_cool_full_k), 0.0, 1.0))
+                        r_frac = 0.0
+                    else:
+                        d_frac = 0.0
+                        r_frac = 0.0
                 else:
-                    d_frac = 0.0
-                    r_frac = 0.0
+                    if cz > 0.0:
+                        d_frac = float(np.clip(cz / max(0.1, p.damper_cool_full_k), 0.0, 1.0))
+                        r_frac = 0.0
+                    else:
+                        d_frac = 0.0
+                        r_frac = 0.0
 
                 d_idx = self.zone_damper_act_idx[z_g]
                 if d_idx >= 0:
@@ -565,20 +579,18 @@ class TeamV2Policy:
                 if r_idx >= 0:
                     continuous[r_idx] = self._norm_action(r_frac, self.reheat_bounds[0], self.reheat_bounds[1])
 
-        # Hệ thống nước nóng (HWS): đặt nước 310 K khi không sưởi để Burner tiêu thụ = 0 W
         if any_reheat:
             if 0 <= self.water_discrete_idx < self.n_discrete:
                 discrete[self.water_discrete_idx] = 1
             max_dem = max(reheat_demands)
-            mean_cold = float(np.mean(raw_cold)) if len(raw_cold) > 0 else 0.0
+            mean_h_all = float(np.mean(heat_need)) if len(heat_need) > 0 else 0.0
             global_raw_cold = float(np.max(raw_cold)) if len(raw_cold) > 0 else 0.0
-            h_dem = max(max_dem, 0.5 * mean_cold)
+            h_dem = 0.5 * max_dem + 0.5 * mean_h_all
 
-            cold_boost = 0.35 if oat_k < 278.0 else 0.0
+            cold_boost = (0.25 if oat_k < 273.15 else 0.0) + (0.25 if global_raw_cold > 1.0 else 0.0)
             w_frac = float(np.clip(h_dem / max(0.1, p.water_temp_full_k) + cold_boost, 0.0, 1.0))
             t_water_sp = p.water_temp_min_heat_k + (p.water_temp_max_heat_k - p.water_temp_min_heat_k) * w_frac
 
-            # Evening harvest: hạ setpoint về 310 K vào cuối ngày để dùng nốt nhiệt dư trong bồn
             if (
                 cmode_now
                 and hod_float >= float(self.evening_start_hour) - p.evening_harvest_hours
@@ -588,8 +600,6 @@ class TeamV2Policy:
 
             dp_frac = float(np.clip(h_dem / max(0.1, p.water_dp_full_k), 0.0, 1.0))
             dp_bar = p.water_dp_min_bar + (p.water_dp_max_bar - p.water_dp_min_bar) * dp_frac
-            if global_raw_cold > 2.0:
-                dp_bar = max(dp_bar, min(self.water_dp_bounds[1], 20.0))
 
             if self.water_temp_idx is not None:
                 continuous[self.water_temp_idx] = self._norm_action(
@@ -604,7 +614,7 @@ class TeamV2Policy:
                 discrete[self.water_discrete_idx] = 0
             if self.water_temp_idx is not None:
                 continuous[self.water_temp_idx] = self._norm_action(
-                    342.0, self.water_temp_bounds[0], self.water_temp_bounds[1]
+                    338.0, self.water_temp_bounds[0], self.water_temp_bounds[1]
                 )
             if self.water_pressure_idx is not None:
                 continuous[self.water_pressure_idx] = -1.0

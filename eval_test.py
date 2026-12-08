@@ -90,7 +90,7 @@ def main() -> None:
         pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpts", type=Path, nargs="*", default=[], help="Các file .pt cần chấm (TeamV1 luôn được chấm kèm)")
-    ap.add_argument("--split", choices=["test", "val", "train30"], default="test")
+    ap.add_argument("--split", choices=["test", "val", "calib12", "train30"], default="test")
     ap.add_argument("--days", type=float, default=30.0)
     ap.add_argument("--workers", type=int, default=4, help="Số tiến trình CPU (máy 8 GB RAM: dùng 2)")
     ap.add_argument("--include-v2", action=argparse.BooleanOptionalAction, default=True, help="Chấm kèm TeamV2 vật lý")
@@ -106,9 +106,18 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("checkpoints/test_results.csv"))
     args = ap.parse_args()
 
-    from smart_buildings.ml.scenario_split import SHIPPED_DIR, build_split, short_key, scenario_dir
+    from smart_buildings.ml.scenario_split import (
+        SHIPPED_DIR,
+        build_split,
+        calib12_scenarios,
+        lb_correlation_lines,
+        scenario_dir,
+        short_key,
+    )
 
-    if args.split == "train30":
+    if args.split == "calib12":
+        scens = calib12_scenarios()
+    elif args.split == "train30":
         scens = sorted(
             d
             for b_dir in sorted(SHIPPED_DIR.glob("building_train_*"))
@@ -174,6 +183,10 @@ def main() -> None:
     for lab in labels[1:]:
         worst = max(keys, key=lambda k: _ratio(res[(lab, k)], res[("TeamV1", k)]))
         print(f"  {lab}: kịch bản tệ nhất so với TeamV1 = {worst} ({_ratio(res[(lab, worst)], res[('TeamV1', worst)]):.2f}x)")
+
+    mean_by_lab = {lab: float(np.mean([res[(lab, k)] for k in keys])) for lab in labels}
+    for ln in lb_correlation_lines(mean_by_lab):
+        print(ln)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="", encoding="utf-8") as f:

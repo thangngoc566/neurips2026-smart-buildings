@@ -387,7 +387,7 @@ def _run_diag_job(
     from smart_buildings.baselines.team_v1 import TeamV1Policy
     from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
     from smart_buildings.ml.feature_extractor import BuildingGraphExtractor
-    from smart_buildings.ml.scenario_split import short_key
+    from smart_buildings.ml.scenario_split import lb_correlation_lines, short_key
 
     (
         label,
@@ -773,8 +773,10 @@ def _resolve_scenarios(preset: str, custom: list[str] | None) -> list[Path]:
             for d in sorted(b_dir.iterdir())
             if (d / "config.gin").exists()
         )
-    from smart_buildings.ml.scenario_split import build_split, scenario_dir
+    from smart_buildings.ml.scenario_split import build_split, calib12_scenarios, scenario_dir
 
+    if preset == "calib12":
+        return calib12_scenarios()
     split = build_split(use_generated=True)
     if preset == "val":
         return split["val"]
@@ -794,7 +796,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument(
         "--preset",
-        choices=["heavy", "heavy4", "val", "test", "shipped30", "train30"],
+        choices=["heavy", "heavy4", "val", "test", "calib12", "shipped30", "train30"],
         default="heavy",
         help="Nhóm kịch bản cần chẩn đoán",
     )
@@ -836,7 +838,9 @@ def main() -> None:
     if args.v2_ckpt is not None:
         policies.append((args.v2_ckpt.name, "v2", str(args.v2_ckpt)))
     ckpt_names = [c.name for c in args.ckpts]
-    use_parent = len(set(ckpt_names)) != len(ckpt_names) or any(c.name in ("TeamV1", "fixed_setpoint") for c in args.ckpts)
+    use_parent = len(set(ckpt_names)) != len(ckpt_names) or any(
+        c.name in ("TeamV1", "TeamV2", "fixed_setpoint") for c in args.ckpts
+    )
     for c in args.ckpts:
         lab = f"{c.parent.name}/{c.name}" if use_parent else c.name
         policies.append((lab, "v4", str(c)))
@@ -886,7 +890,7 @@ def main() -> None:
                 flush=True,
             )
 
-    from smart_buildings.ml.scenario_split import short_key
+    from smart_buildings.ml.scenario_split import lb_correlation_lines, short_key
 
     scen_keys = [short_key(s) for s in scens]
 
@@ -918,6 +922,10 @@ def main() -> None:
             mean_row += f"{m:>12.5f} ({_ratio(m, base_mean):4.2f}x)"
     best_mean_lab = min(labels, key=lambda lb: float(np.mean([records[(lb, k)]["mae"] for k in scen_keys])))
     print(mean_row + f"  | {best_mean_lab}")
+
+    mean_by_lab = {lab: float(np.mean([records[(lab, k)]["mae"] for k in scen_keys])) for lab in labels}
+    for line in lb_correlation_lines(mean_by_lab):
+        print(line)
 
     # Bảng 2: Phân rã 3 thành phần Comfort / Energy / Carbon
     print("\n=== BẢNG 2: PHÂN RÃ REWARD (Comfort + Energy + Carbon = MAE) ===")
