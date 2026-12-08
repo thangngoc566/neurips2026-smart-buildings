@@ -1,4 +1,4 @@
-"""Policy AI Hybrid Không-Thời gian (TeamGNNPolicy v4.4: Dual-Regime + Thermo Guard + Climate Router)."""
+"""Policy AI Hybrid Không-Thời gian (TeamGNNPolicy v4.5: nền TeamV1/TeamV2 + Dual-Regime + Thermo Guard + Climate Router)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from smart_buildings.baselines.team_v1 import TeamV1Policy
+from smart_buildings.baselines.base_policies import LEGACY_BASE, make_base_policy, normalize_base_name
 from smart_buildings.ml.feature_extractor import BuildingGraphExtractor
 from smart_buildings.ml.residual_gnn import ResidualHeteroGNN
 
@@ -24,8 +24,9 @@ def _load_v4_model(
     safety_guard: bool | None,
     residual_scale: float | None,
     thermo_guard: bool | None,
-) -> tuple[ResidualHeteroGNN, bool, bool]:
-    """Tự nhận diện kiến trúc v4.1-v4.4 (dual_regime, guards, residual_scale) từ checkpoint."""
+) -> tuple[ResidualHeteroGNN, bool, bool, dict[str, Any]]:
+    """Tự nhận diện kiến trúc v4.1-v4.5 (dual_regime, guards, residual_scale, nền) từ checkpoint."""
+    base_info: dict[str, Any] = {"base_policy": LEGACY_BASE, "v2_params": None}
     unlock_discrete = True
     ckpt_guard = False
     ckpt_thermo = False
@@ -40,6 +41,8 @@ def _load_v4_model(
                 ckpt_guard = bool(state.get("safety_guard", False))
                 ckpt_thermo = bool(state.get("thermo_guard", False))
                 ckpt_rs = float(state.get("residual_scale", 1.0))
+                base_info["base_policy"] = normalize_base_name(state.get("base_policy"))
+                base_info["v2_params"] = state.get("v2_params")
             else:
                 sd = state
             is_dual = isinstance(sd, dict) and ("ahu_heat_head.0.weight" in sd)
@@ -52,7 +55,7 @@ def _load_v4_model(
             )
             model.load_state_dict(sd, strict=True)
             model.eval()
-            return model, unlock_discrete, True
+            return model, unlock_discrete, True, base_info
         except RuntimeError:
             print(f"[TeamGNNPolicy] Bỏ qua checkpoint cũ khác kiến trúc ({ckpt_path.name}), dùng khởi tạo v4.4.")
 
@@ -64,7 +67,7 @@ def _load_v4_model(
         thermo_guard=bool(thermo_guard) if thermo_guard is not None else False,
     )
     fallback.eval()
-    return fallback, unlock_discrete, False
+    return fallback, unlock_discrete, False, base_info
 
 
 class TeamGNNPolicy:
@@ -82,14 +85,21 @@ class TeamGNNPolicy:
         thermo_guard: bool | None = None,
         cold_checkpoint_path: str | Path | None = None,
         cold_oat_threshold_c: float = 2.0,
+        base_policy: str | None = None,
     ):
-        """`None` ở các cờ bảo vệ -> tự đọc theo metadata checkpoint. `cold_checkpoint_path` nhận .pt hoặc 'TEAMV1'."""
-        self.base_policy = TeamV1Policy(building_meta_data, action_spec)
+        """`None` ở các cờ bảo vệ / `base_policy` -> tự đọc theo metadata checkpoint.
+
+        `cold_checkpoint_path` nhận .pt hoặc 'BASE' (alias cũ 'TEAMV1'): trả về hành động của nền khi trời rét.
+        """
         self.extractor = BuildingGraphExtractor(building_meta_data)
 
         ckpt = Path(checkpoint_path) if checkpoint_path else DEFAULT_CHECKPOINT
-        self.model, self.unlock_discrete, self.has_weights = _load_v4_model(
+        self.model, self.unlock_discrete, self.has_weights, base_info = _load_v4_model(
             ckpt, safety_guard, residual_scale, thermo_guard
+        )
+        self.base_name = normalize_base_name(base_policy or base_info["base_policy"])
+        self.base_policy = make_base_policy(
+            self.base_name, building_meta_data, action_spec, base_info.get("v2_params")
         )
         self.h_global, self.h_ahu = self.model.init_hidden(
             self.extractor.n_ahu, device="cpu"
@@ -104,13 +114,19 @@ class TeamGNNPolicy:
         self.cold_h_ahu: torch.Tensor | None = None
 
         cold_str = str(cold_checkpoint_path).strip() if cold_checkpoint_path is not None else ""
-        if cold_str.upper() == "TEAMV1":
+        if cold_str.upper() in ("TEAMV1", "BASE"):
             self.cold_mode = "teamv1"
         elif cold_str:
-            c_m, c_u, c_ok = _load_v4_model(
+            c_m, c_u, c_ok, c_info = _load_v4_model(
                 Path(cold_str), safety_guard, residual_scale, thermo_guard
             )
-            if c_ok:
+            if c_ok and normalize_base_name(c_info["base_policy"]) != self.base_name:
+                print(
+                    f"[TeamGNNPolicy] cold_checkpoint {cold_str} train trên nền {c_info['base_policy']} "
+                    f"khác nền {self.base_name} -> vùng rét dùng nền."
+                )
+                self.cold_mode = "teamv1"
+            elif c_ok:
                 self.cold_mode = "model"
                 self.cold_model = c_m
                 self.cold_unlock_discrete = c_u

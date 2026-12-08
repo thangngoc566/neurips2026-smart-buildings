@@ -348,9 +348,12 @@ class BuildingGraphExtractor:
         cont = base_act["continuous_action"].copy()
         disc = base_act["discrete_action"].copy()
 
+        base_disc = base_act["discrete_action"]
         for k in range(self.n_ahu):
             disc[k] = int(ahu_disc[k])
-            if disc[k] == 0:
+            if disc[k] == 0 and int(base_disc[k]) == 0:
+                pass  # nền cũng tắt AHU này -> giữ nguyên giá trị nền (TeamV2 đặt SAT 305 K để chiller = 0 W)
+            elif disc[k] == 0:
                 cont[self.temp_indices[k]] = -1.0
                 if k < len(self.pressure_indices):
                     cont[self.pressure_indices[k]] = -1.0
@@ -372,6 +375,8 @@ class BuildingGraphExtractor:
                 cont[self.water_indices[0]] = water_cont[0]
             if len(self.pressure_indices) > self.n_ahu:
                 cont[self.pressure_indices[-1]] = water_cont[1]
+        elif 0 <= self.water_discrete_idx < self.n_discrete and int(base_disc[self.water_discrete_idx]) == 0:
+            pass  # nền cũng tắt bơm -> giữ nguyên giá trị nền (TeamV2 ủ nóng nồi hơi trước giờ mở cửa)
         else:
             if self.water_indices:
                 cont[self.water_indices[0]] = -1.0
