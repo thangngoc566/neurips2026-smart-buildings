@@ -1,0 +1,13 @@
+# Initial candidate-search settings. Tune on train; freeze before validation.
+horizon: 6
+discount: 0.99
+correction_scale: 1.0
+modes: [baseline, eco, comfort, precondition]
+pressure_step: 0.15
+temperature_step_k: 1.0
+water_step_k: 2.0
+damper_step: 0.1
+switch_penalty: 0.0005
+change_penalty: 0.0001
+minimum_gain: 0.0001
+comfort_guard: true

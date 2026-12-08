@@ -31,6 +31,7 @@ env/
 # anything.
 results/
 smart_buildings/results/
+training_runs/
 
 # Holdout data must never enter this repo. These rules are a backstop in case a
 # generator is ever pointed at the default output path.

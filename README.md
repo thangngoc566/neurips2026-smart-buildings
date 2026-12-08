@@ -289,6 +289,120 @@ set.
 | `baseline_returns.json` | Baseline `total_reward` per training scenario, at 8640-step episodes. Printed by `score_leaderboard.py` as a reference range; it does not enter the metric. |
 | `check_scales.py` | Assert every scenario's reward denominators match the expected `c x K`. |
 
+## Local development and evaluation
+
+Run these commands from `starter-kit` with the project's Python environment.
+`training_runs/manifest.json` defines the exact train, validation, and local
+holdout scenarios prepared by `prepare_training.py`.
+
+The frozen reference for the thermal/MPC work is
+`configs/policies/pid_kp035.json`. It points to a standalone snapshot of the
+already-exported PID policy with `kp=0.35`, verified by its SHA-256 hash. Editing
+the live PID implementation does not change this reference.
+
+```bash
+# Short local smoke test on two train scenarios; this is not a final score.
+python -m smart_buildings.run_experiment --split train --steps 288 --scenarios 2 --workers 2 --output training_runs/local_smoke_v1
+
+# Diagnose sensor/action timing on one train scenario before fitting dynamics.
+python -m smart_buildings.audit_alignment --output training_runs/alignment_v1
+
+# Full validation: all 15 validation scenarios, 8640 steps per scenario.
+python -m smart_buildings.run_experiment --split validation --workers 2 --output training_runs/local_validation_v1
+```
+
+The evaluator writes `scores.csv`, `ranking.json`, run fingerprints, progress,
+and per-scenario summaries. It measures policy inference separately from
+simulator time. Short runs and scenario subsets are restricted to train;
+validation and local holdout require complete 8640-step episodes. Every policy
+in a comparison must complete exactly the same expected scenarios.
+
+Pass multiple frozen policy JSON files with `--policy` to compare them in one
+run. Choose a new output directory whenever code, model artifacts, or inputs
+change; completed results are reused only when their fingerprints match.
+
+The alignment audit saves `report.json`, `trace.csv`, and
+`diagnostic_trace.npz`. Its physical simulator temperatures are privileged,
+diagnostic-only values: they must never be used as deployed policy inputs or
+mixed into the normal training dataset. Preserve observation/action history
+when preparing thermal-model data, and verify the measured sensor delay first.
+
+Local validation guides development. Kaggle submissions are reserved for
+selected candidates after local checks and export parity checks.
+
+### Thermal model and MPC pipeline
+
+The thermal branch uses a shared regularized linear dynamics model and a
+small receding-horizon search around the frozen PID. The planner compares
+baseline, economy, comfort and preconditioning actions, accounting for the
+audited one-step temperature-sensor delay. Models consume public observations,
+metadata and history only. Outside weather is held constant within a forecast;
+no future weather strip is read at inference.
+
+```bash
+# 1. Collect train-only episodes under PID and bounded exploration.
+python -m smart_buildings.collect_rollouts --output training_runs/thermal_data_v1 --steps 2016 --scenarios 5 --profiles baseline explore --workers 4
+
+# 2. Fit dynamics and reward-component proxies. Select regularization by
+#    holding out whole buildings INSIDE train; competition validation is unused.
+python -m smart_buildings.fit_thermal --dataset training_runs/thermal_data_v1 --output training_runs/thermal_v2
+
+# 3. Embed inference source, coefficients and configuration into one policy.
+python -m smart_buildings.export_mpc --model training_runs/thermal_v2/model.npz --config configs/mpc.yaml --output training_runs/mpc_v1 --name thermal_mpc
+
+# 4. Smoke-test the EXACT exported artifact beside the frozen PID.
+python -m smart_buildings.run_experiment --policy configs/policies/pid_kp035.json training_runs/mpc_v1/policy.json --split train --steps 288 --scenarios 2 --workers 4 --output training_runs/mpc_smoke_v1
+
+# 5. Compare both artifacts on all 15 validation scenarios at full length.
+python -m smart_buildings.run_experiment --policy configs/policies/pid_kp035.json training_runs/mpc_v1/policy.json --split validation --workers 4 --output training_runs/mpc_validation_v1
+```
+
+Choose fresh output directories when changing code/configuration. Collection
+and fitting refuse validation/holdout datasets. Raw collection keeps all
+observations and commands; the fitter aligns delayed temperature targets with
+the previous command and aligns cost targets with post-action temperatures.
+Forecast MAE in the model report is diagnostic, not the competition metric.
+
+The exporter creates `submission_policy.py`, `submission_notebook.ipynb`,
+`policy.json` and `export.json`. Weights and configuration are embedded in the
+standalone source, so the local runner evaluates the same inference code as
+the notebook. Per-scenario summaries include planner fallback/mode counts and
+policy latency. The original PID submission remains the reference until a
+candidate demonstrates a better complete local validation score.
+
+### V3 adaptive dynamics and independent AHU control
+
+V3 keeps the V2 shared model as a prior. Optional recursive least squares learns
+a small residual model for each zone using only already-revealed temperature
+transitions. At observation t the update uses action t-2, accounting for the
+audited sensor delay. Simulated MPC forecasts never update the adaptive fit;
+resetting a policy clears all episode-specific learning.
+
+Optional local search changes one AHU and its zones at a time. It considers
+economy, comfort, preconditioning, rest and assist actions, coordinates the
+shared water pump, and limits the number of candidate forecasts per step.
+The original planner and frozen V2 artifact retain their existing defaults.
+
+The three configurations `configs/mpc_v3_{adaptive,local,combined}.yaml` isolate
+adaptation, local search, and their combination. The experiment driver first
+runs a train-only leave-building-out forecast diagnostic, compares all three
+exports with V2 on five train scenarios, and confirms a qualified winner on all
+15 train scenarios. These are seven-day development runs, not final scores.
+With `--validate-winner`, only a candidate passing both train gates runs the
+complete 15-scenario, 30-day local validation. The driver never submits to Kaggle.
+
+```powershell
+.\.venv\Scripts\python.exe -u training_runs\v3_round\run_v3.py --workers 4 --validate-winner
+
+# In a second terminal, monitor the existing job without starting another run.
+powershell -ExecutionPolicy Bypass -File .\training_runs\v3_round\watch_progress.ps1
+```
+
+Progress and logs are under `training_runs/v3_round`. Train results go to
+`training_runs/mpc_v3_train_screen` and `training_runs/mpc_v3_train_confirmation`;
+qualified validation results go to `training_runs/mpc_validation_v3`.
+V2 remains the validated reference until a complete comparison supports V3.
+
 ## License / attribution
 
 Apache License 2.0 (see `LICENSE`). Builds on Google's open-source Smart
