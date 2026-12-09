@@ -1,19 +1,21 @@
-"""Chấm checkpoint trên tập TEST giữ riêng (mô phỏng đề thi ẩn) — chạy SAU khi train, trước khi nộp.
+"""Chấm policy/checkpoint trên tập TEST giữ riêng, tập Validation, hoặc trọn bộ 30 kịch bản train (chuẩn BTC).
 
 TEST = 2 tòa nhà sinh mới (chưa từng train/validate) x 6 thành phố, dùng 12 dải thời tiết không xuất hiện
-ở bất kỳ kịch bản Train/Validation nào. Điểm mỗi kịch bản = |trung bình reward mỗi bước| trên `--days`
-ngày (giống cách BTC chấm: 30 ngày), càng thấp càng tốt. Luôn chấm kèm TeamV1 để so sánh tỷ lệ.
+ở bất kỳ kịch bản Train/Validation nào.
+TRAIN30 = 30 kịch bản chính thức trong smart_buildings/training_scenarios (tính đúng leaderboard metric).
+Điểm mỗi kịch bản = |trung bình reward mỗi bước| trên `--days` ngày (30 ngày = 8640 bước), càng thấp càng tốt.
 
 Ví dụ:
-    python eval_test.py --ckpts checkpoints/residual_gnn.pt checkpoints/residual_gnn_latest.pt
-    python eval_test.py --ckpts a.pt --guard on --days 7 --workers 2      # thử nhanh / ép bật rào an toàn
-    python eval_test.py --ckpts a.pt --split val                           # chấm 30 ngày trên tập Validation
+    python eval_test.py --split train30 --days 30 --workers 4             # So TeamV1 vs TeamV2 chuẩn 30 kịch bản BTC
+    python eval_test.py --split test --days 30 --workers 4                # So TeamV1 vs TeamV2 trên 12 đề thi ẩn
+    python eval_test.py --ckpts it0210.pt --cold-ckpt it0060.pt --workers 4
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import multiprocessing as mp
 import os
 import sys
@@ -23,28 +25,46 @@ from pathlib import Path
 import numpy as np
 
 
-def _run_job(job: tuple[str, str, str, int, str]) -> tuple[str, str, float, int, float]:
-    """job = (label, ckpt_path|'', scenario_dir, n_steps, guard) -> (label, scen_key, mae, steps, seconds)."""
+def _run_job(
+    job: tuple[str, str, str, str, int, str, str, str, float],
+) -> tuple[str, str, float, int, float]:
+    """job = (label, kind, ckpt_or_json, scenario_dir, n_steps, guard, thermo, cold_ckpt, cold_oat_c)."""
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
     import torch
 
     torch.set_num_threads(1)
     from smart_buildings.baselines.team_gnn import TeamGNNPolicy
     from smart_buildings.baselines.team_v1 import TeamV1Policy
+    from smart_buildings.baselines.team_v2 import TeamV2Params, TeamV2Policy
     from smart_buildings.evaluate import create_building_meta_data, load_hybrid_environment
     from smart_buildings.ml.scenario_split import short_key
 
-    label, ckpt, scen, n_steps, guard = job
+    label, kind, ckpt, scen, n_steps, guard, thermo, cold_ckpt, cold_oat_c = job
     t0 = time.time()
     scen_p = Path(scen)
     env = load_hybrid_environment(scen_p / "config.gin")
     env.metrics_path = None
     meta = create_building_meta_data(env, scen_p)
-    if ckpt:
+    if kind == "gnn":
         g = None if guard == "ckpt" else (guard == "on")
-        policy = TeamGNNPolicy(meta, env.action_spec(), checkpoint_path=ckpt, safety_guard=g)
+        tg = None if thermo == "ckpt" else (thermo == "on")
+        cold_arg = cold_ckpt.strip() if cold_ckpt.strip() else None
+        policy = TeamGNNPolicy(
+            meta,
+            env.action_spec(),
+            checkpoint_path=ckpt,
+            safety_guard=g,
+            thermo_guard=tg,
+            cold_checkpoint_path=cold_arg,
+            cold_oat_threshold_c=cold_oat_c,
+        )
         if not policy.has_weights:
             raise RuntimeError(f"Không nạp được checkpoint {ckpt}")
+    elif kind == "teamv2":
+        p_obj = None
+        if ckpt and Path(ckpt).is_file():
+            p_obj = TeamV2Params.from_dict(json.loads(Path(ckpt).read_text(encoding="utf-8")))
+        policy = TeamV2Policy(meta, env.action_spec(), params=p_obj)
     else:
         policy = TeamV1Policy(meta, env.action_spec())
 
@@ -70,31 +90,69 @@ def main() -> None:
         pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ckpts", type=Path, nargs="*", default=[], help="Các file .pt cần chấm (TeamV1 luôn được chấm kèm)")
-    ap.add_argument("--split", choices=["test", "val"], default="test")
+    ap.add_argument("--split", choices=["test", "val", "calib12", "train30"], default="test")
     ap.add_argument("--days", type=float, default=30.0)
     ap.add_argument("--workers", type=int, default=4, help="Số tiến trình CPU (máy 8 GB RAM: dùng 2)")
+    ap.add_argument("--include-v2", action=argparse.BooleanOptionalAction, default=True, help="Chấm kèm TeamV2 vật lý")
+    ap.add_argument("--v2-params-json", type=Path, default=None, help="File JSON siêu tham số cho TeamV2 (tùy chọn)")
     ap.add_argument("--guard", choices=["ckpt", "on", "off"], default="ckpt",
-                    help="Rào an toàn vùng lạnh: theo metadata checkpoint / ép bật / ép tắt")
+                    help="Rào an toàn 2 chiều Bật/Tắt: theo metadata checkpoint / ép bật / ép tắt")
+    ap.add_argument("--thermo-guard", choices=["ckpt", "on", "off"], default="ckpt",
+                    help="Rào vật lý Continuous (SAT sưởi & gió tươi): theo checkpoint / ép bật / ép tắt")
+    ap.add_argument("--cold-ckpt", type=str, default="",
+                    help="Checkpoint vùng rét (hoặc 'TEAMV1') dùng chung cho router thời tiết khi OAT < --cold-oat-c")
+    ap.add_argument("--cold-oat-c", type=float, default=2.0,
+                    help="Ngưỡng OAT trung bình trượt 24h (°C) để chuyển sang --cold-ckpt")
     ap.add_argument("--out", type=Path, default=Path("checkpoints/test_results.csv"))
     args = ap.parse_args()
 
-    from smart_buildings.ml.scenario_split import build_split, scenario_dir
+    from smart_buildings.ml.scenario_split import (
+        SHIPPED_DIR,
+        build_split,
+        calib12_scenarios,
+        lb_correlation_lines,
+        scenario_dir,
+        short_key,
+    )
 
-    split = build_split(use_generated=True)
-    if args.split == "test":
+    if args.split == "calib12":
+        scens = calib12_scenarios()
+    elif args.split == "train30":
+        scens = sorted(
+            d
+            for b_dir in sorted(SHIPPED_DIR.glob("building_train_*"))
+            if b_dir.is_dir()
+            for d in sorted(b_dir.iterdir())
+            if (d / "config.gin").exists()
+        )
+    elif args.split == "test":
+        split = build_split(use_generated=True)
         scens = [scenario_dir(b, w) for b, w in split["test_pairs"]]
     else:
+        split = build_split(use_generated=True)
         scens = split["val"]
     n_steps = int(round(args.days * 288))
 
-    labels = ["TeamV1"] + [c.name for c in args.ckpts]
-    if len(set(labels)) != len(labels):  # trùng tên file ở 2 thư mục khác nhau
-        labels = ["TeamV1"] + [f"{c.parent.name}/{c.name}" for c in args.ckpts]
-    paths = [""] + [str(c) for c in args.ckpts]
-    # Kịch bản lạnh/tòa nhà lớn chạy trước để không bị dồn cuối
-    jobs = [(lab, pth, s.as_posix(), n_steps, args.guard) for s in scens for lab, pth in zip(labels, paths)]
-    print(f"Chấm {len(scens)} kịch bản x {len(labels)} policy x {args.days:g} ngày = {len(jobs)} job trên {args.workers} CPU "
-          f"(guard={args.guard})", flush=True)
+    policies: list[tuple[str, str, str]] = [("TeamV1", "teamv1", "")]
+    if args.include_v2:
+        policies.append(("TeamV2", "teamv2", str(args.v2_params_json) if args.v2_params_json else ""))
+    ckpt_names = [c.name for c in args.ckpts]
+    use_parent = len(set(ckpt_names)) != len(ckpt_names) or any(c.name in ("TeamV1", "TeamV2") for c in args.ckpts)
+    for c in args.ckpts:
+        lab = f"{c.parent.name}/{c.name}" if use_parent else c.name
+        policies.append((lab, "gnn", str(c)))
+    labels = [p[0] for p in policies]
+
+    jobs = [
+        (lab, kind, pth, s.as_posix(), n_steps, args.guard, args.thermo_guard, args.cold_ckpt, args.cold_oat_c)
+        for s in scens
+        for lab, kind, pth in policies
+    ]
+    print(
+        f"Chấm {args.split} ({len(scens)} kịch bản) x {len(labels)} policy x {args.days:g} ngày = {len(jobs)} job trên {args.workers} CPU "
+        f"(guard={args.guard}, thermo={args.thermo_guard}, cold={args.cold_ckpt or 'none'}<{args.cold_oat_c:g}C)",
+        flush=True,
+    )
 
     res: dict[tuple[str, str], float] = {}
     t0 = time.time()
@@ -125,6 +183,10 @@ def main() -> None:
     for lab in labels[1:]:
         worst = max(keys, key=lambda k: _ratio(res[(lab, k)], res[("TeamV1", k)]))
         print(f"  {lab}: kịch bản tệ nhất so với TeamV1 = {worst} ({_ratio(res[(lab, worst)], res[('TeamV1', worst)]):.2f}x)")
+
+    mean_by_lab = {lab: float(np.mean([res[(lab, k)] for k in keys])) for lab in labels}
+    for ln in lb_correlation_lines(mean_by_lab):
+        print(ln)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="", encoding="utf-8") as f:
