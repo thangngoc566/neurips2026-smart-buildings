@@ -346,16 +346,19 @@ class BuildingGraphExtractor:
     ) -> dict[str, np.ndarray]:
         """Ghép các hành động thực thể thành dictionary hành động hợp lệ cho Simulator."""
         cont = base_act["continuous_action"].copy()
-        disc = base_act["discrete_action"].copy()
+        base_disc = base_act["discrete_action"]
+        disc = base_disc.copy()
 
         for k in range(self.n_ahu):
             disc[k] = int(ahu_disc[k])
             if disc[k] == 0:
-                cont[self.temp_indices[k]] = -1.0
-                if k < len(self.pressure_indices):
-                    cont[self.pressure_indices[k]] = -1.0
-                if k < len(self.recirc_indices):
-                    cont[self.recirc_indices[k]] = 1.0
+                # Chỉ ép về -1/+1 nếu model tự tắt một AHU mà base đang bật; giữ nguyên base_act khi base cũng đang OFF (VD: IDLE_OFF SAT=+1.0 của TeamV2)
+                if int(base_disc[k]) != 0:
+                    cont[self.temp_indices[k]] = -1.0
+                    if k < len(self.pressure_indices):
+                        cont[self.pressure_indices[k]] = -1.0
+                    if k < len(self.recirc_indices):
+                        cont[self.recirc_indices[k]] = 1.0
             else:
                 cont[self.temp_indices[k]] = ahu_cont[k, 0]
                 if k < len(self.pressure_indices):
@@ -364,6 +367,11 @@ class BuildingGraphExtractor:
                     cont[self.recirc_indices[k]] = ahu_cont[k, 2]
 
         hws_on = bool(hws_disc == 1)
+        base_hws_on = (
+            bool(int(base_disc[self.water_discrete_idx]) == 1)
+            if 0 <= self.water_discrete_idx < self.n_discrete
+            else False
+        )
         if 0 <= self.water_discrete_idx < self.n_discrete:
             disc[self.water_discrete_idx] = 1 if hws_on else 0
 
@@ -372,14 +380,26 @@ class BuildingGraphExtractor:
                 cont[self.water_indices[0]] = water_cont[0]
             if len(self.pressure_indices) > self.n_ahu:
                 cont[self.pressure_indices[-1]] = water_cont[1]
-        else:
+        elif base_hws_on:
             if self.water_indices:
                 cont[self.water_indices[0]] = -1.0
             if len(self.pressure_indices) > self.n_ahu:
                 cont[self.pressure_indices[-1]] = -1.0
 
         valid_d = self.zone_damper_act_idx >= 0
-        cont[self.zone_damper_act_idx[valid_d]] = zone_cont[valid_d, 0]
+        if valid_d.any():
+            if self.n_ahu > 0:
+                valid_parent = (self.zone_to_ahu >= 0) & (self.zone_to_ahu < self.n_ahu)
+                parent_on = np.zeros(len(self.zone_damper_act_idx), dtype=bool)
+                parent_was_on = np.zeros(len(self.zone_damper_act_idx), dtype=bool)
+                parent_on[valid_parent] = disc[self.zone_to_ahu[valid_parent]] > 0
+                parent_was_on[valid_parent] = base_disc[self.zone_to_ahu[valid_parent]] > 0
+                write_on = valid_d & (parent_on | (~valid_parent))
+                write_flip_off = valid_d & valid_parent & (~parent_on) & parent_was_on
+                cont[self.zone_damper_act_idx[write_on]] = zone_cont[write_on, 0]
+                cont[self.zone_damper_act_idx[write_flip_off]] = -1.0
+            else:
+                cont[self.zone_damper_act_idx[valid_d]] = zone_cont[valid_d, 0]
 
         valid_r = self.zone_reheat_act_idx >= 0
         if hws_on:

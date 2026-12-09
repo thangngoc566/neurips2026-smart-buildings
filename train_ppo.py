@@ -49,13 +49,20 @@ import torch.nn.functional as F
 from torch.distributions import Bernoulli, Normal, kl_divergence
 
 from smart_buildings.baselines.team_v1 import TeamV1Policy
+from smart_buildings.baselines.team_v2 import TeamV2Policy
 from smart_buildings.evaluate import (
     create_building_meta_data,
     load_hybrid_environment,
 )
 from smart_buildings.ml.feature_extractor import BuildingGraphExtractor
 from smart_buildings.ml.residual_gnn import ResidualHeteroGNN, apply_full_range_residual
-from smart_buildings.ml.scenario_split import build_split, climate_bucket, short_key, weather_mean_temp_c
+from smart_buildings.ml.scenario_split import (
+    build_split,
+    calib12_scenarios,
+    climate_bucket,
+    short_key,
+    weather_mean_temp_c,
+)
 
 
 def _interleave_temp_bucket(dirs: list[Path], rng: random.Random) -> list[str]:
@@ -257,10 +264,41 @@ def evaluate_hybrid_log_prob(
     return cont_lp, cont_ent
 
 
+def _make_base_policy(
+    base_policy_name: str,
+    meta: dict[str, Any],
+    action_spec: Any,
+) -> TeamV1Policy | TeamV2Policy:
+    if str(base_policy_name).lower() == "team_v2":
+        return TeamV2Policy(meta, action_spec)
+    return TeamV1Policy(meta, action_spec)
+
+
+def _peek_base_action(
+    base_policy: TeamV1Policy | TeamV2Policy,
+    obs: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Lấy hành động nền tại bước bootstrap mà không làm thay đổi trạng thái nội bộ."""
+    if isinstance(base_policy, TeamV2Policy):
+        saved = base_policy.get_state()
+        try:
+            return base_policy.get_action(obs)
+        finally:
+            base_policy.set_state(saved)
+    _ = base_policy._active_window(obs)  # no state mutation
+    pid_copy = {k: dict(v) for k, v in base_policy.pid_state.items()}
+    w_int_copy = base_policy._water_integral
+    try:
+        return base_policy.get_action(obs)
+    finally:
+        base_policy.pid_state = pid_copy
+        base_policy._water_integral = w_int_copy
+
+
 class EpisodeState:
     """Giữ nguyên môi trường + trạng thái GRU xuyên suốt 8,640 bước (đủ 30/30 ngày)."""
 
-    def __init__(self, scenario_dir: Path, hidden_dim: int = 96):
+    def __init__(self, scenario_dir: Path, hidden_dim: int = 96, base_policy_name: str = "team_v2"):
         self.scenario_dir = scenario_dir
         self.name = f"{scenario_dir.parent.name}/{scenario_dir.name}"
         self.env = load_hybrid_environment(scenario_dir / "config.gin")
@@ -268,7 +306,8 @@ class EpisodeState:
         self.meta = create_building_meta_data(self.env, scenario_dir)
         self.action_spec = self.env.action_spec()
 
-        self.base_policy = TeamV1Policy(self.meta, self.action_spec)
+        self.base_policy_name = str(base_policy_name).lower()
+        self.base_policy = _make_base_policy(self.base_policy_name, self.meta, self.action_spec)
         self.extractor = BuildingGraphExtractor(self.meta)
         self.hidden_dim = hidden_dim
 
@@ -279,7 +318,7 @@ class EpisodeState:
         self.h_ahu = torch.zeros((self.extractor.n_ahu, hidden_dim), dtype=torch.float32)
 
     def preroll(self, n_steps: int) -> None:
-        """Chạy trước `n_steps` bước bằng TeamV1 (không học) để các worker lệch pha ngày trong tuần."""
+        """Chạy trước `n_steps` bước bằng base_policy (không học) để các worker lệch pha ngày trong tuần."""
         for _ in range(max(0, min(n_steps, 8640 - 288))):
             act = self.base_policy.get_action(self.obs)
             self.extractor.extract(self.obs)  # giữ bộ đệm cảm biến (dT, OAT 1h) liên tục
@@ -303,6 +342,7 @@ def _worker_process_loop(
     preroll_steps: int = 0,
     dual_regime: bool = False,
     thermo_guard: bool = False,
+    base_policy_name: str = "team_v2",
 ) -> None:
     """Tiến trình Worker độc lập trên 1 nhân CPU: chạy nối tiếp trọn 8,640 bước mỗi kịch bản."""
     os.environ.setdefault("WRAPT_DISABLE_EXTENSIONS", "true")
@@ -331,7 +371,7 @@ def _worker_process_loop(
             gc.collect()
             scen_path = Path(scenario_queue[q_idx % len(scenario_queue)])
             q_idx += 1
-            active_ep = EpisodeState(scen_path, hidden_dim=hidden_dim)
+            active_ep = EpisodeState(scen_path, hidden_dim=hidden_dim, base_policy_name=base_policy_name)
             if pending_preroll > 0:
                 # Chỉ kịch bản ĐẦU TIÊN được chạy trước -> độ lệch pha giữ nguyên cho cả phiên
                 active_ep.preroll(pending_preroll)
@@ -479,16 +519,7 @@ def _worker_process_loop(
                         else ep.extractor._prev_zone_temps.copy()
                     )
                     saved_oat = list(ep.extractor._oat_history)
-                    base_peek = ep.base_policy._active_window(ep.obs)  # no state mutation
-                    _ = base_peek
-                    # Peek bằng bản sao trạng thái PID để không cộng dồn sai integral của PID
-                    pid_copy = {
-                        k: dict(v) for k, v in ep.base_policy.pid_state.items()
-                    }
-                    w_int_copy = ep.base_policy._water_integral
-                    b_act_peek = ep.base_policy.get_action(ep.obs)
-                    ep.base_policy.pid_state = pid_copy
-                    ep.base_policy._water_integral = w_int_copy
+                    b_act_peek = _peek_base_action(ep.base_policy, ep.obs)
 
                     b_parts_peek = ep.extractor.decompose_base_action(b_act_peek)
                     g_peek = ep.extractor.extract(ep.obs)
@@ -534,7 +565,7 @@ def _worker_process_loop(
                     model.load_state_dict(state_dict)
                     model.eval()
 
-                val_ep = EpisodeState(Path(scen_dir_str), hidden_dim=hidden_dim)
+                val_ep = EpisodeState(Path(scen_dir_str), hidden_dim=hidden_dim, base_policy_name=base_policy_name)
                 tot_r = 0.0
                 scored = 0
                 for t in range(warmup_steps + score_steps):
@@ -605,6 +636,7 @@ class ParallelEnvPool:
         stagger_steps: int = 0,
         dual_regime: bool = False,
         thermo_guard: bool = False,
+        base_policy_name: str = "team_v2",
     ):
         ctx = mp.get_context("spawn")
         self.num_workers = len(worker_queues)
@@ -618,7 +650,7 @@ class ParallelEnvPool:
                 args=(
                     w_id, child_conn, w_queue, hidden_dim, gamma, gae_lambda, seed,
                     safety_guard, residual_scale, w_id * stagger_steps,
-                    dual_regime, thermo_guard,
+                    dual_regime, thermo_guard, base_policy_name,
                 ),
                 daemon=True,
             )
@@ -1053,7 +1085,21 @@ def _save_ckpt(path: Path, payload: dict[str, Any]) -> None:
 def main() -> None:
     wall_start = time.time()
     parser = argparse.ArgumentParser(
-        description="Train Spatio-Temporal Hybrid GNN-GRU v4.4 with 4-Worker Parallel PPO"
+        description="Train Spatio-Temporal Hybrid GNN-GRU v5.0 / v4.4 with Parallel PPO"
+    )
+    parser.add_argument(
+        "--base-policy",
+        type=str,
+        choices=["team_v1", "team_v2"],
+        default="team_v2",
+        help="Chính sách nền cho PPO Residual (mặc định team_v2 = v5.0; team_v1 = v4.4)",
+    )
+    parser.add_argument(
+        "--val-preset",
+        type=str,
+        choices=["val", "calib12"],
+        default="val",
+        help="Bộ kịch bản Validation (val = mặc định không rò rỉ đề thi; calib12 = 12 kịch bản calibration)",
     )
     parser.add_argument(
         "--epochs",
@@ -1095,8 +1141,8 @@ def main() -> None:
         help="Hệ số trung bình trượt trọng số EMA dùng chấm Val & lưu bản tốt nhất (0 = tắt EMA)",
     )
     parser.add_argument(
-        "--discrete-warmup-frac", type=float, default=0.45,
-        help="Tỷ lệ TIẾN ĐỘ đầu phiên giữ công tắc theo TeamV1 (>= 1.0 = chỉ tối ưu Continuous như v2)",
+        "--discrete-warmup-frac", type=float, default=None,
+        help="Tỷ lệ TIẾN ĐỘ đầu phiên giữ công tắc theo base policy (mặc định: 1.0 cho team_v2 = khóa Discrete; 0.45 cho team_v1)",
     )
     parser.add_argument(
         "--safety-guard", action=argparse.BooleanOptionalAction, default=True,
@@ -1152,12 +1198,16 @@ def main() -> None:
         print(f"[CẢNH BÁO] Không sinh được tòa nhà mới ({exc!r}) -> chỉ dùng tòa nhà có sẵn!")
         split = build_split(use_generated=False)
     train_dirs: list[Path] = split["train"]
-    val_dirs = [d.as_posix() for d in split["val"]]
-    n_core = int(split.get("val_core_n", len(val_dirs)))
+    if args.val_preset == "calib12":
+        val_dirs = [d.as_posix() for d in calib12_scenarios()]
+        n_core = len(val_dirs)
+    else:
+        val_dirs = [d.as_posix() for d in split["val"]]
+        n_core = int(split.get("val_core_n", len(val_dirs)))
     core_keys = [short_key(d) for d in val_dirs[:n_core]]
     print(
         f"Dữ liệu ({time.time() - t_data:.0f}s): Train {len(train_dirs)} kịch bản x 30 ngày "
-        f"| Validation {len(val_dirs)} kịch bản: {', '.join(short_key(d) for d in val_dirs)}"
+        f"| Validation ({args.val_preset}) {len(val_dirs)} kịch bản: {', '.join(short_key(d) for d in val_dirs)}"
     )
 
     steps_per_iter = args.num_workers * args.rollout_steps
@@ -1177,23 +1227,45 @@ def main() -> None:
     best_score = math.inf
     dual_regime = bool(args.dual_regime)
     thermo_guard = bool(args.thermo_guard)
+    base_policy_name = args.base_policy.lower()
 
     train_ckpt_f, best_ckpt_f = _resolve_resume_files(args.resume_from, args.save_path)
     preloaded_ckpt: Any = None
     if train_ckpt_f is not None:
         try:
             preloaded_ckpt = torch.load(train_ckpt_f, map_location=device, weights_only=True)
-            sd_peek = (
-                preloaded_ckpt["model_state_dict"]
-                if isinstance(preloaded_ckpt, dict) and "model_state_dict" in preloaded_ckpt
-                else preloaded_ckpt
+            ckpt_base = (
+                str(preloaded_ckpt.get("base_policy", "team_v1")).lower()
+                if isinstance(preloaded_ckpt, dict)
+                else "team_v1"
             )
-            has_dual_heads = isinstance(sd_peek, dict) and "ahu_heat_head.0.weight" in sd_peek
-            if has_dual_heads != dual_regime:
-                print(
-                    f"Lưu ý: tự khớp kiến trúc checkpoint ({train_ckpt_f.name}) -> dual_regime={has_dual_heads}."
+            if ckpt_base != base_policy_name:
+                if args.resume_from is None:
+                    print(
+                        f"Lưu ý: phát hiện checkpoint cũ ({train_ckpt_f.name}) dùng base_policy={ckpt_base} "
+                        f"khác --base-policy={base_policy_name} (không truyền --resume-from) -> bỏ qua tự động resume, train mới từ đầu!"
+                    )
+                    preloaded_ckpt = None
+                    train_ckpt_f = None
+                    best_ckpt_f = None
+                else:
+                    print(
+                        f"Lưu ý: checkpoint --resume-from ({train_ckpt_f.name}) dùng base_policy={ckpt_base} "
+                        f"khác --base-policy={base_policy_name} -> tự động chuyển base_policy={ckpt_base}!"
+                    )
+                    base_policy_name = ckpt_base
+            if preloaded_ckpt is not None:
+                sd_peek = (
+                    preloaded_ckpt["model_state_dict"]
+                    if isinstance(preloaded_ckpt, dict) and "model_state_dict" in preloaded_ckpt
+                    else preloaded_ckpt
                 )
-            dual_regime = has_dual_heads
+                has_dual_heads = isinstance(sd_peek, dict) and "ahu_heat_head.0.weight" in sd_peek
+                if has_dual_heads != dual_regime:
+                    print(
+                        f"Lưu ý: tự khớp kiến trúc checkpoint ({train_ckpt_f.name}) -> dual_regime={has_dual_heads}."
+                    )
+                dual_regime = has_dual_heads
         except Exception:
             preloaded_ckpt = None
 
@@ -1256,11 +1328,14 @@ def main() -> None:
     elif ckpt_residual_scale is not None:
         residual_scale = ckpt_residual_scale
     else:
-        residual_scale = 0.45
+        residual_scale = 0.35 if base_policy_name == "team_v2" else 0.45
     model.residual_scale = residual_scale
 
+    ver_str = "5.0" if base_policy_name == "team_v2" else "4.4"
+    base_label = "TeamV2" if base_policy_name == "team_v2" else "TeamV1"
     val_protocol = (
-        f"v4.4|{','.join(short_key(d) for d in val_dirs)}|w{args.val_warmup_steps}|s{args.val_steps}"
+        f"v{ver_str}|bp={base_policy_name}|{args.val_preset}|{','.join(short_key(d) for d in val_dirs)}"
+        f"|w{args.val_warmup_steps}|s{args.val_steps}"
         f"|rs{residual_scale:.2f}|g{int(args.safety_guard)}|dr{int(dual_regime)}|tg{int(thermo_guard)}"
     )
 
@@ -1288,12 +1363,19 @@ def main() -> None:
     worker_queues = partition_scenarios_balanced(train_dirs, args.num_workers, seed=effective_seed)
     stagger_steps = int(round(args.stagger_days * 288))
 
-    force_cont_only = args.discrete_warmup_frac >= 1.0
+    discrete_warmup_frac = (
+        float(args.discrete_warmup_frac)
+        if args.discrete_warmup_frac is not None
+        else (1.0 if base_policy_name == "team_v2" else 0.45)
+    )
+    force_cont_only = discrete_warmup_frac >= 1.0
     if resumed_unlocked and force_cont_only:
-        print("Lưu ý: --discrete-warmup-frac >= 1.0 -> ép khóa công tắc Bật/Tắt theo TeamV1 (chỉ tối ưu Continuous).")
+        print(
+            f"Lưu ý: --discrete-warmup-frac >= 1.0 -> ép khóa công tắc Bật/Tắt theo {base_label} (chỉ tối ưu Continuous)."
+        )
 
     print(
-        f"=== Huấn luyện v4.4 | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
+        f"=== Huấn luyện v{ver_str} (base={base_policy_name}) | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
         f"| Guard: {args.safety_guard} | dual_regime={dual_regime} | thermo_guard={thermo_guard} "
         f"| rs={residual_scale:.2f} | seq_len={args.seq_len} "
         f"| gamma={args.gamma:g} v_clip={v_clip:g} kl={args.target_kl:g} ema={args.ema_decay:g} ==="
@@ -1301,7 +1383,7 @@ def main() -> None:
     print(
         f"Cấu hình: tối đa {total_iters} vòng x ({args.num_workers} workers x {args.rollout_steps} bước = "
         f"{steps_per_iter} bước/vòng, {iters_per_full_epoch} vòng/epoch) | lệch pha {args.stagger_days:g} ngày/worker "
-        f"| mở khóa công tắc ở {args.discrete_warmup_frac:.0%} tiến độ"
+        f"| mở khóa công tắc ở {discrete_warmup_frac:.0%} tiến độ"
         + (" (tắt theo cấu hình)" if force_cont_only else (" (đã mở từ phiên trước)" if resumed_unlocked else ""))
     )
 
@@ -1316,6 +1398,7 @@ def main() -> None:
         stagger_steps=stagger_steps,
         dual_regime=dual_regime,
         thermo_guard=thermo_guard,
+        base_policy_name=base_policy_name,
     )
 
     def progress_of(it_done: int) -> float:
@@ -1326,7 +1409,7 @@ def main() -> None:
         return min(1.0, p_it)
 
     try:
-        # 2. Mốc TeamV1 thuần trên đúng các kịch bản Validation (đo lại mỗi phiên, tất định)
+        # 2. Mốc Base thuần trên đúng các kịch bản Validation (đo lại mỗi phiên, tất định)
         base_per: dict[str, float] = {}
         if args.eval_every > 0:
             t_v0 = time.time()
@@ -1336,7 +1419,7 @@ def main() -> None:
             detail = " | ".join(f"{k}:{v:.4f}" for k, v in base_per.items())
             base_core = float(np.mean([base_per[k] for k in core_keys]))
             print(
-                f"[Mốc TeamV1] Val MAE = {base_mean:.5f} ({len(val_dirs)} kịch bản) | {n_core} kịch bản cũ = "
+                f"[Mốc {base_label}] Val MAE = {base_mean:.5f} ({len(val_dirs)} kịch bản) | {n_core} kịch bản lõi = "
                 f"{base_core:.5f} ({time.time() - t_v0:.0f}s)\n  {detail}",
                 flush=True,
             )
@@ -1346,7 +1429,7 @@ def main() -> None:
             t0 = time.time()
             global_it = prev_completed_iters + it
             prog = progress_of(it - 1)
-            if not force_cont_only and not unlock_disc and prog >= args.discrete_warmup_frac:
+            if not force_cont_only and not unlock_disc and prog >= discrete_warmup_frac:
                 unlock_disc = True
                 print(
                     f"\n>>> [PHA 2 @ Vòng {global_it}, tiến độ {prog:.0%}] Mở khóa Hybrid Action "
@@ -1400,6 +1483,7 @@ def main() -> None:
 
             meta = {
                 "iter": global_it,
+                "base_policy": base_policy_name,
                 "unlock_discrete": unlock_disc,
                 "safety_guard": bool(args.safety_guard),
                 "dual_regime": bool(dual_regime),
@@ -1408,7 +1492,7 @@ def main() -> None:
                 "gamma": float(args.gamma),
                 "ema_decay": float(args.ema_decay),
                 "ema_step": int(ema_step),
-                "version": "4.4",
+                "version": ver_str,
             }
 
             should_eval = args.eval_every > 0 and (
@@ -1457,14 +1541,14 @@ def main() -> None:
                     _save_ckpt(args.save_path, payload)
                     verdict = f"==> [NEW BEST] -> đã lưu {args.save_path.name}"
                 elif score >= mean_base:
-                    verdict = "--> [LOẠI] chưa thắng TeamV1 về trung bình"
+                    verdict = f"--> [LOẠI] chưa thắng {base_label} về trung bình"
                 elif not passes:
-                    verdict = f"--> [LOẠI] {worst_key} tệ hơn TeamV1 {worst:.2f}x (> {1 + args.gate_tol:.2f}x)"
+                    verdict = f"--> [LOẠI] {worst_key} tệ hơn {base_label} {worst:.2f}x (> {1 + args.gate_tol:.2f}x)"
                 else:
                     verdict = f"--> [Không vượt kỷ lục {best_score:.5f}]"
                 ema_tag = "[EMA] " if use_ema else ""
                 print(
-                    f"  [Val @ Iter {global_it}] {ema_tag}MAE = {score:.5f} (TeamV1 {mean_base:.5f}, {score / max(1e-9, mean_base):.3f}x | {n_core} kịch bản cũ {core_score / max(1e-9, core_base):.3f}x) "
+                    f"  [Val @ Iter {global_it}] {ema_tag}MAE = {score:.5f} ({base_label} {mean_base:.5f}, {score / max(1e-9, mean_base):.3f}x | {n_core} kịch bản lõi {core_score / max(1e-9, core_base):.3f}x) "
                     f"{verdict} ({time.time() - t_ev:.0f}s)\n      {detail}",
                     flush=True,
                 )
@@ -1498,7 +1582,12 @@ def main() -> None:
                 "Xem val_history.csv và các file *_itNNNN.pt để chọn thủ công."
             )
         if args.eval_every > 0:
-            summary = {"val_protocol": val_protocol, "teamv1_per_scenario": base_per, "best_val_mae": best_score}
+            summary = {
+                "val_protocol": val_protocol,
+                "base_policy": base_policy_name,
+                "base_per_scenario": base_per,
+                "best_val_mae": best_score,
+            }
             args.save_path.with_name("val_summary.json").write_text(
                 json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
             )
