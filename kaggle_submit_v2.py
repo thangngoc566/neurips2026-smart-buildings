@@ -102,6 +102,7 @@ class TeamV2Params:
     water_dp_full_k: float = 3.50
     holiday_detect_steps: int = 12
     evening_harvest_hours: float = 0.75
+    harvest_requires_warm: bool = True
     preheat_max_mins: float = 180.0
     precool_max_mins: float = 105.0
     boiler_prewarm_lead_mins: float = 25.0
@@ -695,10 +696,14 @@ class SubmissionPolicy(Policy):
             )
             t_water_sp = p.water_temp_min_heat_k + (w_max - p.water_temp_min_heat_k) * w_frac
 
+            if p.harvest_requires_warm:
+                harvest_ok = global_raw_cold < 0.25 and arctic_w <= 0.0
+            else:
+                harvest_ok = t_water_k > 316.0 or global_raw_cold < 0.25
             if (
                 cmode_now
                 and hod_float >= float(self.evening_start_hour) - p.evening_harvest_hours
-                and (t_water_k > 316.0 or global_raw_cold < 0.25)
+                and harvest_ok
             ):
                 t_water_sp = self.water_temp_bounds[0]
 
