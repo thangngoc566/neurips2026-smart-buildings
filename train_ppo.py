@@ -38,6 +38,7 @@ import multiprocessing as mp
 from multiprocessing.connection import Connection, wait as mp_wait
 import os
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -860,15 +861,19 @@ def ppo_bptt_update(
     target_kl: float = 0.015,
     v_clip: float = 0.5,
     v_beta: float = 0.5,
+    adv_std_floor: float = 0.05,
+    raw_l2_coef: float = 1e-3,
+    mask_raw_l2: bool = False,
+    normalize_active_policy: bool = False,
 ) -> tuple[float, float, float]:
-    """Cập nhật Clipped PPO ổn định v4.3b (Per-worker Adv norm + floor 0.05 + configurable v_clip/v_beta + Minibatch KL stop)."""
+    """Cập nhật Clipped PPO ổn định v5.1/v4.3b (Per-worker Adv norm + masked L2 + active-step normalization)."""
     model.train()
     for tr in worker_trajs:
         if not tr:
             continue
         tr_advs = np.array([s["adv"] for s in tr], dtype=np.float32)
         tr_mean = float(tr_advs.mean())
-        tr_std = max(float(tr_advs.std()), 0.05)
+        tr_std = max(float(tr_advs.std()), float(adv_std_floor))
         for s in tr:
             s["norm_adv"] = float(np.clip((s["adv"] - tr_mean) / tr_std, -5.0, 5.0))
 
@@ -893,6 +898,7 @@ def ppo_bptt_update(
             raw_l2_acc = torch.zeros((), device=device)
             mb_kls: list[float] = []
             step_count = 0
+            active_step_count = 0
 
             for sid in mb_seq_ids:
                 pseq = packed_sequences[sid]
@@ -935,15 +941,43 @@ def ppo_bptt_update(
                     F.smooth_l1_loss(v_clipped, pseq["ret_seq"], beta=v_beta, reduction="none"),
                 )
 
-                p_loss_acc = p_loss_acc - torch.min(surr1, surr2).sum()
-                v_loss_acc = v_loss_acc + v_loss_step.sum()
-                ent_acc = ent_acc + ent_seq.sum()
+                ahu_on_mask = pseq["act_ahu_disc_seq"] > 0.5
+                hws_on_mask = pseq["act_hws_disc_seq"] > 0.5
+                active_steps_mask = ahu_on_mask.any(dim=-1) | hws_on_mask
 
-                raw_l2 = (
-                    out["ahu_raw_mean"].pow(2).mean()
-                    + out["water_raw_mean"].pow(2).mean()
-                    + out["zone_raw_mean"].pow(2).mean()
-                ) / 3.0
+                if normalize_active_policy:
+                    act_f = active_steps_mask.to(pseq["adv_seq"].dtype)
+                    p_loss_acc = p_loss_acc - (torch.min(surr1, surr2) * act_f).sum()
+                    ent_acc = ent_acc + (ent_seq * act_f).sum()
+                    active_step_count += int(active_steps_mask.sum().item())
+                else:
+                    p_loss_acc = p_loss_acc - torch.min(surr1, surr2).sum()
+                    ent_acc = ent_acc + ent_seq.sum()
+                    active_step_count += int(pseq["len"])
+
+                v_loss_acc = v_loss_acc + v_loss_step.sum()
+
+                if mask_raw_l2:
+                    dtype_r = out["ahu_raw_mean"].dtype
+                    free_ahu_f = (ahu_on_mask.unsqueeze(-1) & (~out["guard_ahu_cont"])).to(dtype_r)
+                    ahu_l2 = (out["ahu_raw_mean"].pow(2) * free_ahu_f).sum() / free_ahu_f.sum().clamp(min=1.0)
+                    hws_f = hws_on_mask.to(dtype_r)
+                    wat_l2 = (out["water_raw_mean"].pow(2).mean(dim=-1) * hws_f).sum() / hws_f.sum().clamp(min=1.0)
+                    za_f = ahu_on_mask[:, pseq["zone_to_ahu"]].to(dtype_r)
+                    zd_l2 = (out["zone_raw_mean"][:, :, 0].pow(2) * za_f).sum() / za_f.sum().clamp(min=1.0)
+                    if out["zone_raw_mean"].size(1) > 0:
+                        zr_l2 = (out["zone_raw_mean"][:, :, 1].pow(2).mean(dim=-1) * hws_f).sum() / hws_f.sum().clamp(
+                            min=1.0
+                        )
+                    else:
+                        zr_l2 = out["water_raw_mean"].new_zeros(())
+                    raw_l2 = (ahu_l2 + wat_l2 + 0.5 * (zd_l2 + zr_l2)) / 3.0
+                else:
+                    raw_l2 = (
+                        out["ahu_raw_mean"].pow(2).mean()
+                        + out["water_raw_mean"].pow(2).mean()
+                        + out["zone_raw_mean"].pow(2).mean()
+                    ) / 3.0
                 raw_l2_acc = raw_l2_acc + raw_l2
 
                 if unlock_discrete:
@@ -970,25 +1004,35 @@ def ppo_bptt_update(
                     disc_kl_acc = disc_kl_acc + step_disc_kl.sum()
 
                 with torch.no_grad():
-                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                    mb_kls.append(approx_kl)
-                    epoch_kls.append(approx_kl)
+                    kl_per_step = (ratio - 1.0) - log_ratio
+                    if normalize_active_policy:
+                        if active_steps_mask.any():
+                            approx_kl = float(kl_per_step[active_steps_mask].mean().item())
+                            mb_kls.append(approx_kl)
+                            epoch_kls.append(approx_kl)
+                    else:
+                        approx_kl = float(kl_per_step.mean().item())
+                        mb_kls.append(approx_kl)
+                        epoch_kls.append(approx_kl)
 
                 step_count += int(pseq["len"])
 
-            denom = float(max(1, step_count))
+            p_denom = float(max(1, active_step_count))
+            v_denom = float(max(1, step_count))
             mb_count = float(max(1, len(mb_seq_ids)))
             loss = (
-                p_loss_acc + 0.5 * v_loss_acc - 0.002 * ent_acc + 0.02 * disc_kl_acc
-            ) / denom + 1e-3 * raw_l2_acc / mb_count
+                (p_loss_acc - 0.002 * ent_acc + 0.02 * disc_kl_acc) / p_denom
+                + 0.5 * v_loss_acc / v_denom
+                + float(raw_l2_coef) * raw_l2_acc / mb_count
+            )
 
             optimizer.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
             optimizer.step()
 
-            policy_losses.append(float((p_loss_acc / denom).item()))
-            value_losses.append(float((v_loss_acc / denom).item()))
+            policy_losses.append(float((p_loss_acc / p_denom).item()))
+            value_losses.append(float((v_loss_acc / v_denom).item()))
 
             mb_kl = float(np.mean(mb_kls)) if mb_kls else 0.0
             running_ep_kl = float(np.mean(epoch_kls)) if epoch_kls else 0.0
@@ -1037,19 +1081,28 @@ def _resolve_resume_files(resume_arg: Path | None, save_path: Path) -> tuple[Pat
     """Trả về (train_ckpt_file, best_ckpt_file) từ đường dẫn file hoặc thư mục phiên trước."""
     if resume_arg is not None and resume_arg.exists():
         if resume_arg.is_dir():
+            latest_pref = resume_arg / (save_path.stem + "_latest.pt")
+            best_pref = resume_arg / save_path.name
+            if latest_pref.exists() or best_pref.exists():
+                train_f = latest_pref if latest_pref.exists() else best_pref
+                best_f = best_pref if best_pref.exists() else None
+                return train_f, best_f
             latest_f = resume_arg / "residual_gnn_latest.pt"
             best_f = resume_arg / "residual_gnn.pt"
             train_f = latest_f if latest_f.exists() else (best_f if best_f.exists() else None)
-            return train_f, (best_f if best_f.exists() else train_f)
+            return train_f, (best_f if best_f.exists() else None)
         if resume_arg.name.endswith("_latest.pt"):
             sibling_best = resume_arg.with_name(resume_arg.name[: -len("_latest.pt")] + ".pt")
-        else:
-            sibling_best = resume_arg.parent / "residual_gnn.pt"
+            return resume_arg, (sibling_best if sibling_best.exists() else None)
+        if re.search(r"_it\d+\.pt$", resume_arg.name):
+            sibling_best = resume_arg.parent / save_path.name
+            return resume_arg, (sibling_best if sibling_best.exists() else None)
+        sibling_best = resume_arg.parent / save_path.name
         return resume_arg, (sibling_best if sibling_best.exists() else resume_arg)
 
     latest_local = save_path.with_name(save_path.stem + "_latest.pt")
     if latest_local.exists():
-        return latest_local, (save_path if save_path.exists() else latest_local)
+        return latest_local, (save_path if save_path.exists() else None)
     if save_path.exists():
         return save_path, save_path
     return None, None
@@ -1161,7 +1214,19 @@ def main() -> None:
     parser.add_argument("--val-steps", type=int, default=864, help="Số bước CHẤM mỗi kịch bản (864 = Thứ Hai..Thứ Tư)")
     parser.add_argument(
         "--gate-tol", type=float, default=0.05,
-        help="Loại checkpoint nếu BẤT KỲ kịch bản Validation nào tệ hơn TeamV1 quá tỷ lệ này",
+        help="Loại checkpoint nếu BẤT KỲ kịch bản Validation nào tệ hơn base policy quá tỷ lệ này",
+    )
+    parser.add_argument(
+        "--gate-abs-tol", type=float, default=None,
+        help="Ngưỡng chênh tuyệt đối MAE tối thiểu mới kích hoạt từ chối ở cổng Validation (mặc định: 0.005 cho team_v2; 0.0 cho team_v1)",
+    )
+    parser.add_argument(
+        "--adv-std-floor", type=float, default=None,
+        help="Sàn std chuẩn hóa Advantage mỗi Worker (mặc định: 0.01 cho team_v2; 0.05 cho team_v1)",
+    )
+    parser.add_argument(
+        "--raw-l2-coef", type=float, default=None,
+        help="Hệ số phạt L2 trên raw residual đang bật (mặc định: 1e-4 cho team_v2; 1e-3 cho team_v1)",
     )
     parser.add_argument(
         "--no-generated", action="store_true",
@@ -1331,19 +1396,35 @@ def main() -> None:
         residual_scale = 0.35 if base_policy_name == "team_v2" else 0.45
     model.residual_scale = residual_scale
 
-    ver_str = "5.0" if base_policy_name == "team_v2" else "4.4"
+    ver_str = "5.1" if base_policy_name == "team_v2" else "4.4"
     base_label = "TeamV2" if base_policy_name == "team_v2" else "TeamV1"
+    adv_std_floor = (
+        float(args.adv_std_floor)
+        if args.adv_std_floor is not None
+        else (0.01 if base_policy_name == "team_v2" else 0.05)
+    )
+    raw_l2_coef = (
+        float(args.raw_l2_coef)
+        if args.raw_l2_coef is not None
+        else (1e-4 if base_policy_name == "team_v2" else 1e-3)
+    )
+    gate_abs_tol = (
+        float(args.gate_abs_tol)
+        if args.gate_abs_tol is not None
+        else (0.005 if base_policy_name == "team_v2" else 0.0)
+    )
     val_protocol = (
         f"v{ver_str}|bp={base_policy_name}|{args.val_preset}|{','.join(short_key(d) for d in val_dirs)}"
         f"|w{args.val_warmup_steps}|s{args.val_steps}"
         f"|rs{residual_scale:.2f}|g{int(args.safety_guard)}|dr{int(dual_regime)}|tg{int(thermo_guard)}"
+        f"|at{gate_abs_tol:g}"
     )
 
     # Kỷ lục cũ chỉ được giữ nếu chấm theo CÙNG giao thức Validation (cùng kịch bản, cùng số bước, cùng residual_scale)
     if resumed_successfully and best_ckpt_f is not None and best_ckpt_f.exists():
         try:
             best_ckpt = torch.load(best_ckpt_f, map_location="cpu", weights_only=True)
-            if isinstance(best_ckpt, dict) and best_ckpt.get("val_protocol") == val_protocol:
+            if isinstance(best_ckpt, dict) and best_ckpt.get("val_protocol") == val_protocol and best_ckpt.get("passes_gate", True):
                 best_score = float(best_ckpt["val_mae"])
                 if best_ckpt_f.resolve() != args.save_path.resolve():
                     _save_ckpt(args.save_path, best_ckpt)
@@ -1378,7 +1459,8 @@ def main() -> None:
         f"=== Huấn luyện v{ver_str} (base={base_policy_name}) | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
         f"| Guard: {args.safety_guard} | dual_regime={dual_regime} | thermo_guard={thermo_guard} "
         f"| rs={residual_scale:.2f} | seq_len={args.seq_len} "
-        f"| gamma={args.gamma:g} v_clip={v_clip:g} kl={args.target_kl:g} ema={args.ema_decay:g} ==="
+        f"| gamma={args.gamma:g} v_clip={v_clip:g} kl={args.target_kl:g} ema={args.ema_decay:g} "
+        f"| adv_flr={adv_std_floor:g} l2={raw_l2_coef:g} abs_tol={gate_abs_tol:g} ==="
     )
     print(
         f"Cấu hình: tối đa {total_iters} vòng x ({args.num_workers} workers x {args.rollout_steps} bước = "
@@ -1459,6 +1541,10 @@ def main() -> None:
                 target_kl=args.target_kl,
                 v_clip=v_clip,
                 v_beta=v_beta,
+                adv_std_floor=adv_std_floor,
+                raw_l2_coef=raw_l2_coef,
+                mask_raw_l2=(base_policy_name == "team_v2"),
+                normalize_active_policy=(base_policy_name == "team_v2" and not unlock_disc),
             )
 
             dt = time.time() - t0
@@ -1492,6 +1578,9 @@ def main() -> None:
                 "gamma": float(args.gamma),
                 "ema_decay": float(args.ema_decay),
                 "ema_step": int(ema_step),
+                "adv_std_floor": float(adv_std_floor),
+                "raw_l2_coef": float(raw_l2_coef),
+                "gate_abs_tol": float(gate_abs_tol),
                 "version": ver_str,
             }
 
@@ -1504,15 +1593,17 @@ def main() -> None:
                     eval_sd, val_dirs, args.val_warmup_steps, args.val_steps,
                     unlock_discrete=unlock_disc, mode="model",
                 )
-                # +1e-3 làm mượt: kịch bản có điểm TeamV1 gần 0 không làm tỷ lệ nhảy loạn
+                # +1e-3 làm mượt kết hợp ngưỡng chênh tuyệt đối gate_abs_tol để tránh loại nhầm khi nền gần 0
                 ratios = {k: (per[k] + 1e-3) / (base_per[k] + 1e-3) for k in per}
-                worst_key = max(ratios, key=ratios.get)
+                abs_diffs = {k: per[k] - base_per[k] for k in per}
+                violators = [k for k in per if ratios[k] > 1.0 + args.gate_tol and abs_diffs[k] > gate_abs_tol]
+                worst_key = max(violators, key=ratios.get) if violators else max(ratios, key=ratios.get)
                 worst = ratios[worst_key]
                 mean_base = float(np.mean(list(base_per.values())))
                 core_score = float(np.mean([per[k] for k in core_keys]))
                 core_base = float(np.mean([base_per[k] for k in core_keys]))
-                # Cổng an toàn: (1) thắng TeamV1 về trung bình, (2) không kịch bản nào tệ hơn TeamV1 quá gate_tol
-                passes = score < mean_base and worst <= 1.0 + args.gate_tol
+                # Cổng an toàn: (1) thắng Base về trung bình, (2) không kịch bản nào vừa vượt > gate_tol vừa lệch > gate_abs_tol
+                passes = score < mean_base and len(violators) == 0
                 payload = {
                     "model_state_dict": eval_sd,
                     "is_ema": bool(use_ema),
@@ -1522,6 +1613,7 @@ def main() -> None:
                     "val_per_scenario": per,
                     "val_ratio_vs_teamv1": ratios,
                     "val_worst_ratio": float(worst),
+                    "passes_gate": bool(passes),
                     "val_protocol": val_protocol,
                 }
                 it_path = args.save_path.with_name(f"{args.save_path.stem}_it{global_it:04d}.pt")
@@ -1543,7 +1635,10 @@ def main() -> None:
                 elif score >= mean_base:
                     verdict = f"--> [LOẠI] chưa thắng {base_label} về trung bình"
                 elif not passes:
-                    verdict = f"--> [LOẠI] {worst_key} tệ hơn {base_label} {worst:.2f}x (> {1 + args.gate_tol:.2f}x)"
+                    verdict = (
+                        f"--> [LOẠI] {worst_key} tệ hơn {base_label} {worst:.2f}x "
+                        f"(+{abs_diffs[worst_key]:.4f}, > {1 + args.gate_tol:.2f}x & +{gate_abs_tol:.4f})"
+                    )
                 else:
                     verdict = f"--> [Không vượt kỷ lục {best_score:.5f}]"
                 ema_tag = "[EMA] " if use_ema else ""
