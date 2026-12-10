@@ -1,38 +1,4 @@
-# PPO v4.5 / v4.4 / v4.3b / v4.2 — hướng dẫn train / test / chẩn đoán / nộp trên Kaggle
-
-## v4.5 — model học chỉnh thêm trên nền TeamV2
-
-Nhóm đã chốt TeamV2 (`smart_buildings/baselines/team_v2.py`) làm nền. v4.5 cho model học phần chỉnh thêm
-quanh TeamV2 thay vì TeamV1:
-
-- `train_ppo.py --base-policy team_v2` (mặc định). Với nền TeamV2, mặc định **chỉ học Continuous**
-  (`--discrete-warmup-frac 1.0`: giữ nguyên công tắc bật/tắt của TeamV2) trong biên `--residual-scale 0.30`,
-  giống cách GNN v2 (0.05116) đã làm trên TeamV1. Mốc Validation và cổng an toàn so với **TeamV2**.
-- Tên nền (`base_policy`) và tham số TeamV2 (`v2_params`, nếu dùng `--v2-params-json`) được ghi vào checkpoint.
-  `TeamGNNPolicy`, `eval_test.py` và `kaggle_submit.py` tự dựng lại đúng nền. Checkpoint cũ (v4.4 trở về trước)
-  vẫn tự hiểu là nền TeamV1.
-- `--resume-from` một checkpoint train trên nền khác sẽ bị bỏ qua (train từ đầu): phần chỉnh thêm quanh TeamV1
-  không dùng được cho TeamV2.
-- Sửa `compose_env_action`: khi model giữ nguyên công tắc như nền thì giữ nguyên giá trị của nền (TeamV2 đặt
-  SAT 305 K khi tắt AHU để chiller = 0 W, ủ nóng nồi hơi khi bơm tắt). Đã kiểm tra: model chưa học (iter 0)
-  ra đúng hành động của TeamV2 và TeamV1 (0 lệch / 700 bước); `kaggle_submit.py` ra đúng như `TeamGNNPolicy`.
-
-**Train trên Kaggle GPU (nhánh `nghia`), phiên đầu từ đầu — KHÔNG `--resume-from` output v4.4:**
-```bash
-python train_ppo.py --num-workers 4 --max-hours 11.0 --eval-every 15 --save-path /kaggle/working/residual_gnn.pt
-```
-Log phải có `Nền: TeamV2` và `[Mốc TeamV2] Val MAE = ...`. Phiên 2: thêm `--resume-from /kaggle/input/<output-phien-1>`.
-
-**Chấm trước khi nộp** (so với TeamV2 ở dòng "so với TeamV2"):
-```bash
-python eval_test.py --split calib12 --days 30 --workers 4 --ckpts /kaggle/input/<output>/residual_gnn.pt
-```
-
-**Nộp:** dán `kaggle_submit.py`, đặt `CKPT_NAME`; log phải có `[SubmissionPolicy v4.5] Loaded ... | base=team_v2`.
-Để `BASE_POLICY = None` (theo checkpoint). Không tìm thấy checkpoint thì file tự chạy thuần TeamV2.
-`kaggle_submit.py` chứa bản sao của TeamV2 (`TeamV2Core`): sửa `team_v2.py` thì phải chép lại khối đó.
-
----
+# PPO v4.4 / v4.3b / v4.2 — hướng dẫn train / test / chẩn đoán / nộp trên Kaggle
 
 ## v4.4 giải quyết triệt để vấn đề gì?
 Log 11h của v4.3b và phân tích từng actuator trên [eval_diagnostic.py](eval_diagnostic.py) chỉ ra 2 nguyên nhân gốc rễ tạo hiệu ứng "bập bênh Lạnh ↔ Nóng":

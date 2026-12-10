@@ -73,6 +73,19 @@ class TeamV2Params:
     preheat_max_mins: float = 180.0
     precool_max_mins: float = 105.0
     boiler_prewarm_lead_mins: float = 25.0
+    arctic_oat_k: float = 263.15
+    arctic_oat_span_k: float = 10.0
+    arctic_cold_k: float = 1.50
+    arctic_pre_max_h_k: float = 2.50
+    arctic_margin_low_boost_k: float = 0.45
+    arctic_pre_margin_low_boost_k: float = 0.35
+    arctic_preheat_extra_mins: float = 60.0
+    arctic_pre_press_extra_pa: float = 550.0
+    arctic_heat_press_extra_pa: float = 400.0
+    arctic_damper_drop_k: float = 1.20
+    arctic_reheat_drop_k: float = 1.70
+    arctic_water_temp_extra_k: float = 4.0
+    arctic_water_dp_extra_bar: float = 6.0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "TeamV2Params":
@@ -262,6 +275,28 @@ class TeamV2Policy:
         self._min_occ_seen = 0.0
         self._last_dow = -1
 
+    def get_state(self) -> dict[str, Any]:
+        return {
+            "ahu_active": self._ahu_active.copy(),
+            "pre_woke": self._pre_woke.copy(),
+            "ahu_mode": list(self._ahu_mode),
+            "seen_occ_today": bool(self._seen_occ_today),
+            "cmode_no_occ_steps": int(self._cmode_no_occ_steps),
+            "was_cmode": bool(self._was_cmode),
+            "min_occ_seen": float(self._min_occ_seen),
+            "last_dow": int(self._last_dow),
+        }
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        self._ahu_active = np.array(state["ahu_active"], dtype=bool).copy()
+        self._pre_woke = np.array(state["pre_woke"], dtype=bool).copy()
+        self._ahu_mode = list(state["ahu_mode"])
+        self._seen_occ_today = bool(state["seen_occ_today"])
+        self._cmode_no_occ_steps = int(state["cmode_no_occ_steps"])
+        self._was_cmode = bool(state["was_cmode"])
+        self._min_occ_seen = float(state["min_occ_seen"])
+        self._last_dow = int(state["last_dow"])
+
     def _decode_time_and_env(self, obs: np.ndarray) -> tuple[float, int, bool, bool, bool, float, float]:
         if self.hod_sin_idx >= 0 and self.hod_cos_idx >= 0:
             hod_float = 24.0 * self._cyclic_angle(float(obs[self.hod_sin_idx]), float(obs[self.hod_cos_idx]))
@@ -405,7 +440,10 @@ class TeamV2Policy:
         elif cmode_soon and not cmode_now:
             mins_to_start = 60.0
 
-        max_pre_window = max(p.preheat_max_mins, p.precool_max_mins)
+        # Chỉ kích hoạt nhánh rét cực đoan khi đồng thời trời rét sâu (< -10°C) VÀ phòng thực sự thiếu nhiệt
+        arctic_w = float(np.clip((p.arctic_oat_k - oat_k) / max(1.0, p.arctic_oat_span_k), 0.0, 1.0))
+        eff_preheat_max = p.preheat_max_mins + p.arctic_preheat_extra_mins * arctic_w
+        max_pre_window = max(eff_preheat_max, p.precool_max_mins)
         if is_occ:
             op_mode = "OCCUPIED"
         elif cmode_now and not self._seen_occ_today and self._cmode_no_occ_steps < p.holiday_detect_steps:
@@ -424,6 +462,8 @@ class TeamV2Policy:
         is_pre = op_mode == "PRE_CONDITION"
         lo_z, hi_z = self._read_zone_bands(obs, is_pre=is_pre)
         m_lo, m_hi = self._adaptive_margins(oat_k, is_pre=is_pre)
+        if arctic_w > 0.0:
+            m_lo = m_lo + (p.arctic_pre_margin_low_boost_k if is_pre else p.arctic_margin_low_boost_k) * arctic_w
         target_lo = np.minimum(lo_z + m_lo, 0.5 * (lo_z + hi_z) - 0.15)
         target_hi = np.maximum(hi_z - m_hi, 0.5 * (lo_z + hi_z) + 0.15)
 
@@ -431,7 +471,7 @@ class TeamV2Policy:
         cool_need = np.maximum(0.0, t_zones - target_hi)
         raw_cold = np.maximum(0.0, lo_z - t_zones)
 
-        heat_rate = max(0.040, 0.095 - 0.0012 * max(0.0, 290.0 - oat_k))
+        heat_rate = max(0.040 - 0.015 * arctic_w, 0.095 - 0.0012 * max(0.0, 290.0 - oat_k))
         cool_rate = max(0.040, 0.080 - 0.0010 * max(0.0, oat_k - 295.0))
 
         continuous = np.full(self.n_continuous, -1.0, dtype=np.float32)
@@ -458,12 +498,15 @@ class TeamV2Policy:
             hi_ref = float(np.mean(target_hi[z_idxs]))
             lo_ref = float(np.mean(lo_z[z_idxs]))
             raw_cold_ahu = float(np.max(raw_cold[z_idxs]))
+            arctic_boost = (arctic_w > 0.0) and (
+                raw_cold_ahu > p.arctic_cold_k or (is_pre and max_h > p.arctic_pre_max_h_k)
+            )
 
             # Khóa tuyệt đối nhánh sưởi khi trời nóng trừ sự cố quá lạnh khẩn cấp
             eff_max_h = 0.0 if (oat_k > p.hot_no_heat_oat_k and raw_cold_ahu < p.hot_emerg_cold_k) else max_h
 
             if is_pre:
-                need_h_mins = min(p.preheat_max_mins, eff_max_h / heat_rate + 8.0) if eff_max_h > 0.05 else 0.0
+                need_h_mins = min(eff_preheat_max, eff_max_h / heat_rate + 8.0) if eff_max_h > 0.05 else 0.0
                 need_c_mins = min(p.precool_max_mins, max_c / cool_rate + 10.0) if max_c > 0.05 else 0.0
                 if (eff_max_h > 0.02 and mins_to_start <= need_h_mins) or (
                     max_c > 0.02 and mins_to_start <= need_c_mins
@@ -501,14 +544,21 @@ class TeamV2Policy:
                 self._ahu_mode[k] = "heat"
                 sat_act = 1.0  # 305 K -> tuyệt đối không chạy Chiller
                 recirc_act = -1.0 if oat_k > t_ret + p.free_heat_margin_k else 1.0
-                h_press = 0.60 * mean_h + 0.40 * max_h
+                h_press = (0.45 * mean_h + 0.55 * max_h) if arctic_boost else (0.60 * mean_h + 0.40 * max_h)
                 p_frac = float(np.clip((h_press - p.press_start_heat_k) / max(0.1, p.press_span_heat_k), 0.0, 1.0))
                 p_act = -1.0 if p_frac <= 0.0 else (2.0 * p_frac - 1.0)
-                max_p_pa = (
-                    p.pre_press_heat_max_pa
-                    if is_pre
-                    else (p.heat_press_emerg_pa if raw_cold_ahu > 2.0 else p.heat_press_max_pa)
-                )
+                if is_pre:
+                    max_p_pa = p.pre_press_heat_max_pa + (
+                        p.arctic_pre_press_extra_pa * arctic_w if arctic_boost else 0.0
+                    )
+                elif arctic_boost and raw_cold_ahu > 2.0:
+                    max_p_pa = min(self.press_bounds[1], p.heat_press_emerg_pa + p.arctic_heat_press_extra_pa * arctic_w)
+                elif raw_cold_ahu > 2.0:
+                    max_p_pa = p.heat_press_emerg_pa
+                elif arctic_boost:
+                    max_p_pa = p.heat_press_max_pa + p.arctic_heat_press_extra_pa * arctic_w
+                else:
+                    max_p_pa = p.heat_press_max_pa
                 p_act = min(p_act, self._norm_action(max_p_pa, self.press_bounds[0], self.press_bounds[1]))
 
             else:
@@ -547,14 +597,16 @@ class TeamV2Policy:
             if ctrl["recirc_idx"] is not None:
                 continuous[ctrl["recirc_idx"]] = float(recirc_act)
 
+            d_heat_k = max(0.5, p.damper_heat_full_k - (p.arctic_damper_drop_k * arctic_w if arctic_boost else 0.0))
+            r_heat_k = max(0.5, p.reheat_full_k - (p.arctic_reheat_drop_k * arctic_w if arctic_boost else 0.0))
             for z_g in z_idxs:
                 hz = float(heat_need[z_g])
                 cz = float(cool_need[z_g])
                 if is_heating_dom:
                     if hz > 0.0:
-                        d_frac = float(np.clip(hz / max(0.1, p.damper_heat_full_k), 0.0, 1.0))
+                        d_frac = float(np.clip(hz / max(0.1, d_heat_k), 0.0, 1.0))
                         allow_reh = (oat_k <= p.hot_no_heat_oat_k) or (float(raw_cold[z_g]) >= p.hot_emerg_cold_k)
-                        r_frac = float(np.clip(hz / max(0.1, p.reheat_full_k), 0.0, 1.0)) if allow_reh else 0.0
+                        r_frac = float(np.clip(hz / max(0.1, r_heat_k), 0.0, 1.0)) if allow_reh else 0.0
                         if r_frac > 0.03:
                             any_reheat = True
                             reheat_demands.append(hz)
@@ -586,10 +638,18 @@ class TeamV2Policy:
             mean_h_all = float(np.mean(heat_need)) if len(heat_need) > 0 else 0.0
             global_raw_cold = float(np.max(raw_cold)) if len(raw_cold) > 0 else 0.0
             h_dem = 0.5 * max_dem + 0.5 * mean_h_all
+            arctic_hws = (arctic_w > 0.0) and (
+                global_raw_cold > p.arctic_cold_k or (is_pre and max_dem > p.arctic_pre_max_h_k)
+            )
 
             cold_boost = (0.25 if oat_k < 273.15 else 0.0) + (0.25 if global_raw_cold > 1.0 else 0.0)
             w_frac = float(np.clip(h_dem / max(0.1, p.water_temp_full_k) + cold_boost, 0.0, 1.0))
-            t_water_sp = p.water_temp_min_heat_k + (p.water_temp_max_heat_k - p.water_temp_min_heat_k) * w_frac
+            w_max = (
+                min(self.water_temp_bounds[1], p.water_temp_max_heat_k + p.arctic_water_temp_extra_k * arctic_w)
+                if arctic_hws
+                else p.water_temp_max_heat_k
+            )
+            t_water_sp = p.water_temp_min_heat_k + (w_max - p.water_temp_min_heat_k) * w_frac
 
             if (
                 cmode_now
@@ -598,8 +658,15 @@ class TeamV2Policy:
             ):
                 t_water_sp = self.water_temp_bounds[0]
 
-            dp_frac = float(np.clip(h_dem / max(0.1, p.water_dp_full_k), 0.0, 1.0))
-            dp_bar = p.water_dp_min_bar + (p.water_dp_max_bar - p.water_dp_min_bar) * dp_frac
+            dp_frac = float(
+                np.clip(h_dem / max(0.1, p.water_dp_full_k) + (0.35 * arctic_w if arctic_hws else 0.0), 0.0, 1.0)
+            )
+            dp_max = (
+                min(self.water_dp_bounds[1], p.water_dp_max_bar + p.arctic_water_dp_extra_bar * arctic_w)
+                if arctic_hws
+                else p.water_dp_max_bar
+            )
+            dp_bar = p.water_dp_min_bar + (dp_max - p.water_dp_min_bar) * dp_frac
 
             if self.water_temp_idx is not None:
                 continuous[self.water_temp_idx] = self._norm_action(
@@ -614,7 +681,9 @@ class TeamV2Policy:
                 discrete[self.water_discrete_idx] = 0
             if self.water_temp_idx is not None:
                 continuous[self.water_temp_idx] = self._norm_action(
-                    338.0, self.water_temp_bounds[0], self.water_temp_bounds[1]
+                    min(self.water_temp_bounds[1], 338.0 + 10.0 * arctic_w),
+                    self.water_temp_bounds[0],
+                    self.water_temp_bounds[1],
                 )
             if self.water_pressure_idx is not None:
                 continuous[self.water_pressure_idx] = -1.0

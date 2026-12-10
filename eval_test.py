@@ -183,18 +183,6 @@ def main() -> None:
     for lab in labels[1:]:
         worst = max(keys, key=lambda k: _ratio(res[(lab, k)], res[("TeamV1", k)]))
         print(f"  {lab}: kịch bản tệ nhất so với TeamV1 = {worst} ({_ratio(res[(lab, worst)], res[('TeamV1', worst)]):.2f}x)")
-    if "TeamV2" in labels:
-        # Model train trên nền TeamV2 (v4.5) phải được so với chính TeamV2
-        v2_mean = float(np.mean([res[("TeamV2", k)] for k in keys]))
-        for lab in labels:
-            if lab in ("TeamV1", "TeamV2"):
-                continue
-            m = float(np.mean([res[(lab, k)] for k in keys]))
-            worst = max(keys, key=lambda k: _ratio(res[(lab, k)], res[("TeamV2", k)]))
-            print(
-                f"  {lab}: so với TeamV2 = {_ratio(m, v2_mean):.3f}x | kịch bản tệ nhất {worst} "
-                f"({_ratio(res[(lab, worst)], res[('TeamV2', worst)]):.2f}x)"
-            )
 
     mean_by_lab = {lab: float(np.mean([res[(lab, k)] for k in keys])) for lab in labels}
     for ln in lb_correlation_lines(mean_by_lab):
