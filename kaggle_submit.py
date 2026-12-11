@@ -1,4 +1,4 @@
-"""File nộp bài chuẩn Kaggle v5.0 / v4.4 (TeamV2 / TeamV1 Base + Dual-Regime + Rào vật lý + Bộ định tuyến vùng rét)."""
+"""File nộp bài chuẩn Kaggle v5.2 / v4.4 (TeamV2 v3.0 MPC / TeamV1 Base + Dual-Regime + Rào vật lý + Bộ định tuyến vùng rét)."""
 
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -986,65 +986,72 @@ class TeamV1Core(PIDWaterResetPolicy):
         }
 
 
+_AIR_CP_RHO = 1.2 * 1005.0
+_WATER_KV_FACTOR = 4184.0 * 1000.0 * 0.108 / 3600.0  # 125.52 W / (K * sqrt(bar))
+_T_DIS_MAX = 308.15
+_TANK_CAP_J_PER_K = 4184.0 * 1000.0 * 1.5
 _ECON_K_PER_PA = 0.00322
+
+
+def _extract_room_areas(building_meta_data: dict[str, Any]) -> dict[str, float]:
+    """Trích xuất diện tích sàn thực tế (m^2) từng phòng từ floor_plan & zone_map."""
+    room_areas: dict[str, float] = {}
+    fp = building_meta_data.get("floor_plan")
+    if fp is None:
+        return room_areas
+    try:
+        fp_arr = np.asarray(fp)
+        zm = building_meta_data.get("zone_map")
+        zm_arr = np.asarray(zm) if zm is not None else fp_arr
+        room_dict, _, _, _, _ = building_utils.construct_building_data_types(fp_arr, zm_arr)
+        for rname, coords in room_dict.items():
+            room_areas[rname] = float(len(coords)) * 0.04
+    except Exception:
+        return {}
+    return room_areas
 
 
 @dataclass
 class TeamV2Params:
-    """Siêu tham số vật lý ổn định của TeamV2Core (đồng bộ 100% với team_v2.py)."""
+    """Siêu tham số vật lý ổn định của TeamV2Core (đồng bộ 100% với team_v2.py v3.0 MPC)."""
 
-    margin_low_cold: float = 0.90
-    margin_low_warm: float = 0.05
-    margin_high_hot: float = 0.90
-    margin_high_cold: float = 0.15
-    pre_margin_low: float = 0.40
-    pre_margin_high: float = 0.55
-    damper_heat_full_k: float = 3.20
-    reheat_full_k: float = 3.20
-    damper_cool_full_k: float = 1.35
-    damper_mix_cool_full_k: float = 3.00
-    sat_cool_offset_k: float = 0.80
-    sat_cool_gain: float = 2.30
-    sat_cool_floor_k: float = 287.5
-    sat_pre_floor_k: float = 289.5
-    sat_max_drop_below_min_zone_k: float = 5.50
-    press_start_cool_k: float = 0.85
-    press_span_cool_k: float = 3.60
-    pre_press_cool_max_pa: float = 600.0
-    cool_press_max_pa: float = 1050.0
-    press_start_heat_k: float = 0.50
-    press_span_heat_k: float = 3.50
-    pre_press_heat_max_pa: float = 650.0
-    heat_press_max_pa: float = 1000.0
-    heat_press_emerg_pa: float = 1600.0
-    hot_no_heat_oat_k: float = 289.0
+    g_per_m2: float = 24.0
+    default_room_area_m2: float = 80.0
+    q_alpha: float = 0.45
+    int_gain_w_per_m2: float = 10.0
+    wake_lo_k: float = 0.14
+    wake_hi_k: float = 0.14
+    hyst_hold_k: float = 0.15
+    buf_heat_k: float = 0.55
+    buf_cool_k: float = 0.55
+    drift_gain_heat: float = 0.35
+    drift_gain_cool: float = 0.30
+    pre_buf_heat_k: float = 0.35
+    pre_buf_cool_k: float = 0.55
+    evening_taper_mins: float = 45.0
+    hot_no_heat_oat_k: float = 286.0
+    hot_ema_no_heat_k: float = 294.0
     hot_emerg_cold_k: float = 2.50
-    econ_margin_k: float = 0.30
+    econ_margin_k: float = 0.20
     free_heat_margin_k: float = 2.00
-    water_temp_min_heat_k: float = 314.0
-    water_temp_max_heat_k: float = 346.0
-    water_temp_full_k: float = 3.50
-    water_dp_min_bar: float = 2.50
-    water_dp_max_bar: float = 14.00
-    water_dp_full_k: float = 3.50
-    holiday_detect_steps: int = 12
-    evening_harvest_hours: float = 0.75
-    preheat_max_mins: float = 180.0
-    precool_max_mins: float = 105.0
-    boiler_prewarm_lead_mins: float = 25.0
+    winter_econ_min_oat_k: float = 275.15
+    pre_press_cool_max_pa: float = 550.0
+    cool_press_max_pa: float = 1000.0
+    holiday_detect_steps: int = 4
+    preheat_max_mins: float = 65.0
+    arctic_preheat_extra_mins: float = 75.0
+    precool_max_mins: float = 70.0
+    boiler_prewarm_lead_mins: float = 35.0
     arctic_oat_k: float = 263.15
-    arctic_oat_span_k: float = 10.0
-    arctic_cold_k: float = 1.50
-    arctic_pre_max_h_k: float = 2.50
-    arctic_margin_low_boost_k: float = 0.45
-    arctic_pre_margin_low_boost_k: float = 0.35
-    arctic_preheat_extra_mins: float = 60.0
-    arctic_pre_press_extra_pa: float = 550.0
-    arctic_heat_press_extra_pa: float = 400.0
-    arctic_damper_drop_k: float = 1.20
-    arctic_reheat_drop_k: float = 1.70
-    arctic_water_temp_extra_k: float = 4.0
-    arctic_water_dp_extra_bar: float = 6.0
+    arctic_oat_span_k: float = 15.0
+    water_temp_heat_k: float = 348.0
+    arctic_water_temp_extra_k: float = 2.0
+    water_dp_min_bar: float = 0.25
+    water_valve_safety_mult: float = 1.05
+    evening_harvest_max_sec: float = 4500.0
+    passive_cool_margin_k: float = 0.30
+    cool_min_room_margin_k: float = 0.50
+    cool_req_floor_margin_k: float = 0.60
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "TeamV2Params":
@@ -1058,7 +1065,7 @@ class TeamV2Params:
 
 
 class TeamV2Core:
-    """Bộ điều khiển nền TeamV2 thuần NumPy nhúng trực tiếp cho v5.0 standalone."""
+    """Bộ điều khiển nền TeamV2 v3.0 MPC thuần NumPy nhúng trực tiếp cho v5.2 standalone."""
 
     name = "team_v2"
 
@@ -1121,6 +1128,7 @@ class TeamV2Core:
             suffix="supply_water_temperature_sensor",
         )
 
+        room_areas = _extract_room_areas(building_meta_data)
         ahu_assignments = building_meta_data["ahu_zone_assignments"]
         ahu_ids = sorted(ahu_assignments.keys(), key=self._num_suffix)
         self.n_ahu = min(len(self.temp_indices), len(ahu_ids))
@@ -1136,9 +1144,11 @@ class TeamV2Core:
         zone_obs_list: list[int] = []
         zone_hsp_list: list[int] = []
         zone_csp_list: list[int] = []
+        zone_vav_flow_list: list[int] = []
         zone_damp_act_list: list[int] = []
         zone_reh_act_list: list[int] = []
         zone_to_ahu_list: list[int] = []
+        zone_area_list: list[float] = []
 
         for k, ahu_id in enumerate(self.ahu_ids):
             oat_field = f"ahs_{ahu_id}_outside_air_temperature_sensor"
@@ -1161,9 +1171,13 @@ class TeamV2Core:
                 zone_csp_list.append(
                     self.name_to_idx.get(f"{vav_id}_zone_air_cooling_temperature_setpoint_sensor", -1)
                 )
+                zone_vav_flow_list.append(
+                    self.name_to_idx.get(f"{vav_id}_supply_air_flowrate_setpoint", -1)
+                )
                 zone_damp_act_list.append(act_dict.get("supply_air_damper_percentage_command", -1))
                 zone_reh_act_list.append(act_dict.get("reheat_valve_percentage_command", -1))
                 zone_to_ahu_list.append(k)
+                zone_area_list.append(float(room_areas.get(room, self.params.default_room_area_m2)))
                 z_local_indices.append(g_z)
 
             self.ahus.append(
@@ -1182,9 +1196,12 @@ class TeamV2Core:
         self.zone_obs_idx = np.array(zone_obs_list, dtype=np.int32)
         self.zone_hsp_idx = np.array(zone_hsp_list, dtype=np.int32)
         self.zone_csp_idx = np.array(zone_csp_list, dtype=np.int32)
+        self.zone_vav_flow_idx = np.array(zone_vav_flow_list, dtype=np.int32)
         self.zone_damper_act_idx = np.array(zone_damp_act_list, dtype=np.int32)
         self.zone_reheat_act_idx = np.array(zone_reh_act_list, dtype=np.int32)
         self.zone_to_ahu = np.array(zone_to_ahu_list, dtype=np.int32)
+        self.zone_area = np.array(zone_area_list, dtype=np.float64)
+        self.g_zone = np.maximum(300.0, self.params.g_per_m2 * self.zone_area)
 
         self.reset()
 
@@ -1233,6 +1250,13 @@ class TeamV2Core:
         self._was_cmode = False
         self._min_occ_seen = 0.0
         self._last_dow = -1
+        self._oat_ema: float | None = None
+        self._prev_tz: np.ndarray | None = None
+        self._prev_c_air = np.zeros(self.n_zones, dtype=np.float64)
+        self._prev_t_sup = np.full(self.n_zones, 295.0, dtype=np.float64)
+        self._prev_reh_w = np.zeros(self.n_zones, dtype=np.float64)
+        self._q_dist = np.zeros(self.n_zones, dtype=np.float64)
+        self._est_reheat_w = 50000.0
 
     def get_state(self) -> dict[str, Any]:
         return {
@@ -1244,6 +1268,13 @@ class TeamV2Core:
             "was_cmode": bool(self._was_cmode),
             "min_occ_seen": float(self._min_occ_seen),
             "last_dow": int(self._last_dow),
+            "oat_ema": None if self._oat_ema is None else float(self._oat_ema),
+            "prev_tz": None if self._prev_tz is None else self._prev_tz.copy(),
+            "prev_c_air": self._prev_c_air.copy(),
+            "prev_t_sup": self._prev_t_sup.copy(),
+            "prev_reh_w": self._prev_reh_w.copy(),
+            "q_dist": self._q_dist.copy(),
+            "est_reheat_w": float(self._est_reheat_w),
         }
 
     def set_state(self, state: dict[str, Any]) -> None:
@@ -1255,6 +1286,14 @@ class TeamV2Core:
         self._was_cmode = bool(state["was_cmode"])
         self._min_occ_seen = float(state["min_occ_seen"])
         self._last_dow = int(state["last_dow"])
+        self._oat_ema = None if state.get("oat_ema") is None else float(state["oat_ema"])
+        prev_tz = state.get("prev_tz")
+        self._prev_tz = None if prev_tz is None else np.array(prev_tz, dtype=np.float64).copy()
+        self._prev_c_air = np.array(state["prev_c_air"], dtype=np.float64).copy()
+        self._prev_t_sup = np.array(state["prev_t_sup"], dtype=np.float64).copy()
+        self._prev_reh_w = np.array(state["prev_reh_w"], dtype=np.float64).copy()
+        self._q_dist = np.array(state["q_dist"], dtype=np.float64).copy()
+        self._est_reheat_w = float(state["est_reheat_w"])
 
     def _decode_time_and_env(self, obs: np.ndarray) -> tuple[float, int, bool, bool, bool, float, float]:
         if self.hod_sin_idx >= 0 and self.hod_cos_idx >= 0:
@@ -1299,24 +1338,10 @@ class TeamV2Core:
 
         return hod_float, dow, cmode_now, cmode_soon, is_occ, oat_k, t_water_k
 
-    def _adaptive_margins(self, oat_k: float, is_pre: bool) -> tuple[float, float]:
-        p = self.params
-        if is_pre:
-            return p.pre_margin_low, p.pre_margin_high
-        oat_c = oat_k - 273.15
-        if oat_c <= 10.0:
-            return float(p.margin_low_cold), float(p.margin_high_cold)
-        if oat_c >= 22.0:
-            return float(p.margin_low_warm), float(p.margin_high_hot)
-        w = (oat_c - 10.0) / 12.0
-        m_lo = (1.0 - w) * p.margin_low_cold + w * p.margin_low_warm
-        m_hi = (1.0 - w) * p.margin_high_cold + w * p.margin_high_hot
-        return float(m_lo), float(m_hi)
-
     def _read_zone_bands(self, obs: np.ndarray, is_pre: bool) -> tuple[np.ndarray, np.ndarray]:
         lo_def, hi_def = self.comfort_temp_window
-        lo = np.full(self.n_zones, lo_def, dtype=np.float32)
-        hi = np.full(self.n_zones, hi_def, dtype=np.float32)
+        lo = np.full(self.n_zones, lo_def, dtype=np.float64)
+        hi = np.full(self.n_zones, hi_def, dtype=np.float64)
         if is_pre or self.n_zones == 0:
             return lo, hi
         valid_lo = self.zone_hsp_idx >= 0
@@ -1369,6 +1394,29 @@ class TeamV2Core:
     def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
         p = self.params
         hod_float, dow, cmode_now, cmode_soon, is_occ, oat_k, t_water_k = self._decode_time_and_env(obs)
+        self._oat_ema = oat_k if self._oat_ema is None else (0.99 * self._oat_ema + 0.01 * oat_k)
+
+        if self.n_zones > 0:
+            tz = (obs[self.zone_obs_idx] * self.zone_t_std + self.zone_t_mean).astype(np.float64)
+            vav_max_flow = np.full(self.n_zones, 2.0, dtype=np.float64)
+            vf_valid = self.zone_vav_flow_idx >= 0
+            if np.any(vf_valid):
+                raw_vf = obs[np.maximum(0, self.zone_vav_flow_idx)]
+                ok_vf = vf_valid & np.isfinite(raw_vf) & (raw_vf > 0.1) & (raw_vf < 20.0)
+                vav_max_flow[ok_vf] = raw_vf[ok_vf]
+
+            if self._prev_tz is not None:
+                q_hvac_act = self._prev_c_air * (self._prev_t_sup - tz) + self._prev_reh_w
+                q_obs = np.clip(self.g_zone * (tz - self._prev_tz) - q_hvac_act, -150000.0, 150000.0)
+                self._q_dist = (1.0 - p.q_alpha) * self._q_dist + p.q_alpha * q_obs
+                if cmode_now and not self._was_cmode:
+                    self._q_dist += p.int_gain_w_per_m2 * self.zone_area
+                elif (not cmode_now) and self._was_cmode:
+                    self._q_dist -= p.int_gain_w_per_m2 * self.zone_area
+            self._prev_tz = tz.copy()
+        else:
+            tz = np.empty(0, dtype=np.float64)
+            vav_max_flow = np.empty(0, dtype=np.float64)
 
         if dow != self._last_dow:
             self._last_dow = dow
@@ -1386,11 +1434,6 @@ class TeamV2Core:
             self._cmode_no_occ_steps = 0
         elif cmode_now and not self._seen_occ_today:
             self._cmode_no_occ_steps += 1
-
-        if self.n_zones > 0:
-            t_zones = obs[self.zone_obs_idx] * self.zone_t_std + self.zone_t_mean
-        else:
-            t_zones = np.empty(0, dtype=np.float32)
 
         mins_to_start = 1e6
         if not cmode_now and dow < 5 and hod_float < float(self.morning_start_hour):
@@ -1410,6 +1453,11 @@ class TeamV2Core:
         else:
             op_mode = "IDLE_OFF"
 
+        if self.n_zones > 0:
+            self._prev_c_air[:] = 0.0
+            self._prev_t_sup[:] = tz
+            self._prev_reh_w[:] = 0.0
+
         if op_mode == "IDLE_OFF":
             self._ahu_active[:] = False
             self._pre_woke[:] = False
@@ -1418,25 +1466,37 @@ class TeamV2Core:
 
         is_pre = op_mode == "PRE_CONDITION"
         lo_z, hi_z = self._read_zone_bands(obs, is_pre=is_pre)
-        m_lo, m_hi = self._adaptive_margins(oat_k, is_pre=is_pre)
-        if arctic_w > 0.0:
-            m_lo = m_lo + (p.arctic_pre_margin_low_boost_k if is_pre else p.arctic_margin_low_boost_k) * arctic_w
-        target_lo = np.minimum(lo_z + m_lo, 0.5 * (lo_z + hi_z) - 0.15)
-        target_hi = np.maximum(hi_z - m_hi, 0.5 * (lo_z + hi_z) + 0.15)
+        t_coast = tz + self._q_dist / self.g_zone if self.n_zones > 0 else tz
 
-        heat_need = np.maximum(0.0, target_lo - t_zones)
-        cool_need = np.maximum(0.0, t_zones - target_hi)
-        raw_cold = np.maximum(0.0, lo_z - t_zones)
+        rem_mins = max(0.0, (float(self.evening_start_hour) - hod_float) * 60.0) if cmode_now else 999.0
+        eve_taper = float(np.clip(rem_mins / max(1.0, p.evening_taper_mins), 0.0, 1.0))
+        wake_lo = p.wake_lo_k * (0.35 + 0.65 * eve_taper)
+        wake_hi = p.wake_hi_k * (0.35 + 0.65 * eve_taper)
+        buf_h = p.buf_heat_k * (0.20 + 0.80 * eve_taper)
+        buf_c = p.buf_cool_k * (0.20 + 0.80 * eve_taper)
 
-        heat_rate = max(0.040 - 0.015 * arctic_w, 0.095 - 0.0012 * max(0.0, 290.0 - oat_k))
-        cool_rate = max(0.040, 0.080 - 0.0010 * max(0.0, oat_k - 295.0))
+        if is_pre:
+            t_tgt_h = lo_z + p.pre_buf_heat_k + 0.25 * arctic_w
+            t_tgt_c = hi_z - p.pre_buf_cool_k
+        else:
+            drift_h = np.clip(-self._q_dist / self.g_zone, 0.0, 1.2) if self.n_zones > 0 else tz
+            drift_c = np.clip(self._q_dist / self.g_zone, 0.0, 1.0) if self.n_zones > 0 else tz
+            t_tgt_h = np.minimum(lo_z + buf_h + p.drift_gain_heat * drift_h * eve_taper, 0.5 * (lo_z + hi_z) - 0.3)
+            t_tgt_c = np.maximum(hi_z - buf_c - p.drift_gain_cool * drift_c * eve_taper, 0.5 * (lo_z + hi_z) + 0.3)
 
         continuous = np.full(self.n_continuous, -1.0, dtype=np.float32)
+        for idx in self.temp_indices:
+            continuous[idx] = 1.0
+        for idx in self.recirc_indices:
+            continuous[idx] = 1.0
         discrete = np.zeros(self.n_discrete, dtype=np.int32)
 
+        hot_no_heat = (oat_k > p.hot_no_heat_oat_k) or (self._oat_ema > p.hot_ema_no_heat_k)
+        c_w_max = _WATER_KV_FACTOR * math.sqrt(max(1.0, self.water_dp_bounds[1]))
         any_reheat = False
-        reheat_demands: list[float] = []
         boiler_prewarm_only = False
+        kv_req_all: list[float] = []
+        kv_zone_map: list[tuple[int, float, float, float]] = []
 
         for k, ctrl in enumerate(self.ahus):
             z_idxs = ctrl["zone_indices"]
@@ -1444,42 +1504,73 @@ class TeamV2Core:
                 self._set_ahu_off(k, ctrl, continuous, discrete)
                 continue
 
-            h_arr = heat_need[z_idxs]
-            c_arr = cool_need[z_idxs]
-            max_h = float(np.max(h_arr))
-            mean_h = float(np.mean(h_arr))
-            max_c = float(np.max(c_arr))
-            t_z_ahu = t_zones[z_idxs]
-            t_ret = float(np.mean(t_z_ahu))
-            t_min_ahu = float(np.min(t_z_ahu))
-            hi_ref = float(np.mean(target_hi[z_idxs]))
-            lo_ref = float(np.mean(lo_z[z_idxs]))
-            raw_cold_ahu = float(np.max(raw_cold[z_idxs]))
-            arctic_boost = (arctic_w > 0.0) and (
-                raw_cold_ahu > p.arctic_cold_k or (is_pre and max_h > p.arctic_pre_max_h_k)
-            )
+            tz_a = tz[z_idxs]
+            tc_a = t_coast[z_idxs]
+            lo_a = lo_z[z_idxs]
+            hi_a = hi_z[z_idxs]
+            vf_a = vav_max_flow[z_idxs]
+            t_ret = float(np.mean(tz_a))
+            raw_cold_a = float(np.max(np.maximum(0.0, lo_a - tz_a)))
+            raw_hot_a = float(np.max(np.maximum(0.0, tz_a - hi_a)))
 
-            eff_max_h = 0.0 if (oat_k > p.hot_no_heat_oat_k and raw_cold_ahu < p.hot_emerg_cold_k) else max_h
+            need_h_wake = (not hot_no_heat or raw_cold_a >= p.hot_emerg_cold_k) and (
+                float(np.max(np.maximum(0.0, lo_a + wake_lo - tc_a))) > 0.0 or raw_cold_a > 0.0
+            )
+            need_c_wake = (float(np.max(np.maximum(0.0, tc_a - (hi_a - wake_hi)))) > 0.0) or (raw_hot_a > 0.0)
 
             if is_pre:
-                need_h_mins = min(eff_preheat_max, eff_max_h / heat_rate + 8.0) if eff_max_h > 0.05 else 0.0
-                need_c_mins = min(p.precool_max_mins, max_c / cool_rate + 10.0) if max_c > 0.05 else 0.0
-                if (eff_max_h > 0.02 and mins_to_start <= need_h_mins) or (
-                    max_c > 0.02 and mins_to_start <= need_c_mins
+                def_h = np.maximum(0.0, t_tgt_h[z_idxs] - tz_a) if not hot_no_heat else np.zeros_like(tz_a)
+                def_c = np.maximum(0.0, tz_a - t_tgt_c[z_idxs])
+                max_dh = float(np.max(def_h))
+                max_dc = float(np.max(def_c))
+
+                t_sup_est = 0.7 * t_ret + 0.3 * oat_k
+                w_target = min(self.water_temp_bounds[1], p.water_temp_heat_k)
+                c_air_lim = c_w_max * max(1.0, w_target - t_sup_est) / max(1.0, _T_DIS_MAX - t_sup_est)
+                c_air_pre = np.minimum(c_air_lim, _AIR_CP_RHO * vf_a * math.sqrt(800.0 / 2000.0))
+                q_max_h = c_air_pre * np.maximum(6.0, _T_DIS_MAX - tz_a)
+                steps_h = np.where(
+                    def_h > 0.1,
+                    self.g_zone[z_idxs] * def_h / np.maximum(2000.0, q_max_h + np.minimum(0.0, self._q_dist[z_idxs])),
+                    0.0,
+                )
+                need_h_mins = (
+                    min(eff_preheat_max, float(np.max(steps_h)) * 5.0 * (1.65 + 0.90 * arctic_w) + 10.0 + 10.0 * arctic_w)
+                    if max_dh > 0.1
+                    else 0.0
+                )
+
+                q_max_c = _AIR_CP_RHO * vf_a * math.sqrt(450.0 / 2000.0) * np.maximum(4.0, tz_a - 285.0)
+                steps_c = np.where(
+                    def_c > 0.1,
+                    self.g_zone[z_idxs] * def_c / np.maximum(2000.0, q_max_c - np.maximum(0.0, self._q_dist[z_idxs])),
+                    0.0,
+                )
+                need_c_mins = min(p.precool_max_mins, float(np.max(steps_c)) * 5.0 * 1.45 + 10.0) if max_dc > 0.1 else 0.0
+
+                if (max_dh > 0.08 and mins_to_start <= need_h_mins) or (
+                    max_dc > 0.08 and mins_to_start <= need_c_mins
                 ):
                     self._pre_woke[k] = True
-                ahu_on = bool(self._pre_woke[k] and (eff_max_h > 0.0 or max_c > 0.0))
+                ahu_on = bool(self._pre_woke[k] and (max_dh > 0.02 or max_dc > 0.02))
                 if (
                     not ahu_on
-                    and eff_max_h > 1.2
+                    and max_dh > 1.0
                     and oat_k < 285.0
-                    and mins_to_start <= (need_h_mins + p.boiler_prewarm_lead_mins)
-                    and t_water_k < 332.0
+                    and mins_to_start <= (need_h_mins + p.boiler_prewarm_lead_mins + 10.0 * arctic_w)
+                    and t_water_k < min(self.water_temp_bounds[1] - 2.0, 342.0 + 6.0 * arctic_w)
                 ):
                     boiler_prewarm_only = True
             else:
                 self._pre_woke[k] = False
-                ahu_on = (eff_max_h > 0.0) or (max_c > 0.0)
+                if self._ahu_active[k]:
+                    still_h = (not hot_no_heat or raw_cold_a >= p.hot_emerg_cold_k) and bool(
+                        np.any(tc_a < lo_a + wake_lo + p.hyst_hold_k)
+                    )
+                    still_c = bool(np.any(tc_a > hi_a - wake_hi - p.hyst_hold_k))
+                    ahu_on = bool(still_h or still_c or need_h_wake or need_c_wake)
+                else:
+                    ahu_on = bool(need_h_wake or need_c_wake)
 
             if not ahu_on:
                 self._set_ahu_off(k, ctrl, continuous, discrete)
@@ -1488,140 +1579,185 @@ class TeamV2Core:
             self._ahu_active[k] = True
             discrete[ctrl["run_discrete_idx"]] = 1
 
-            if oat_k > p.hot_no_heat_oat_k and raw_cold_ahu < p.hot_emerg_cold_k:
+            max_h_sig = 0.0 if (hot_no_heat and raw_cold_a < p.hot_emerg_cold_k) else float(
+                np.max(np.maximum(0.0, t_tgt_h[z_idxs] - tc_a))
+            )
+            max_c_sig = float(np.max(np.maximum(0.0, tc_a - t_tgt_c[z_idxs])))
+            if hot_no_heat and raw_cold_a < p.hot_emerg_cold_k:
                 is_heating_dom = False
-            elif oat_k < 285.0 and eff_max_h > 0.0:
+            elif oat_k < p.winter_econ_min_oat_k and max_h_sig > 0.05:
+                is_heating_dom = True
+            elif oat_k < 285.0 and (raw_cold_a > 0.05 or max_h_sig >= max_c_sig):
                 is_heating_dom = True
             else:
-                is_heating_dom = eff_max_h > 0.0 and eff_max_h >= max_c
+                is_heating_dom = max_h_sig > max_c_sig
 
             if is_heating_dom:
                 self._ahu_mode[k] = "heat"
-                sat_act = 1.0
-                recirc_act = -1.0 if oat_k > t_ret + p.free_heat_margin_k else 1.0
-                h_press = (0.45 * mean_h + 0.55 * max_h) if arctic_boost else (0.60 * mean_h + 0.40 * max_h)
-                p_frac = float(np.clip((h_press - p.press_start_heat_k) / max(0.1, p.press_span_heat_k), 0.0, 1.0))
-                p_act = -1.0 if p_frac <= 0.0 else (2.0 * p_frac - 1.0)
-                if is_pre:
-                    max_p_pa = p.pre_press_heat_max_pa + (
-                        p.arctic_pre_press_extra_pa * arctic_w if arctic_boost else 0.0
+                recirc_frac = 0.0 if oat_k > t_ret + p.free_heat_margin_k else 0.7
+                t_sup = min(recirc_frac * t_ret + (1.0 - recirc_frac) * oat_k, self.sat_bounds[1])
+
+                q_req = self.g_zone[z_idxs] * (t_tgt_h[z_idxs] - tz_a) - self._q_dist[z_idxs]
+                want_heat = (tc_a < t_tgt_h[z_idxs]) & (q_req > 0.0)
+                if hot_no_heat:
+                    want_heat = want_heat & ((lo_a - tz_a) >= p.hot_emerg_cold_k)
+
+                t_dis = min(_T_DIS_MAX, max(t_sup + 2.0, t_water_k - 0.5 if t_water_k >= 312.0 else 330.0))
+                v_req = np.where(want_heat, q_req / (_AIR_CP_RHO * np.maximum(4.0, t_dis - t_tgt_h[z_idxs])), 0.0)
+
+                tw_lim = max(t_water_k, 312.0)
+                c_air_opt = c_w_max * max(0.0, tw_lim - t_sup) / max(1.0, _T_DIS_MAX - t_sup)
+                v_opt_max = max(0.15, 0.98 * c_air_opt / _AIR_CP_RHO)
+                v_req = np.where(want_heat, np.minimum(v_req, v_opt_max), v_req)
+
+                want_pcool = (~want_heat) & (tc_a > hi_a - p.passive_cool_margin_k) & (t_sup < tz_a - 1.0)
+                if np.any(want_pcool):
+                    q_pcool = self.g_zone[z_idxs] * (tz_a - t_tgt_c[z_idxs]) + self._q_dist[z_idxs]
+                    v_pcool = np.maximum(0.0, q_pcool) / (_AIR_CP_RHO * np.maximum(2.0, t_tgt_c[z_idxs] - t_sup))
+                    v_req = np.where(want_pcool, v_pcool, v_req)
+
+                p_need = 2000.0 * (float(np.max(v_req / vf_a)) ** 2)
+                p_pa = float(np.clip(p_need, 200.0, self.press_bounds[1]))
+                flow_scale = math.sqrt(p_pa / 2000.0)
+                d_frac = np.clip(v_req / (vf_a * flow_scale), 0.1, 1.0)
+                c_air_act = d_frac * vf_a * flow_scale * _AIR_CP_RHO
+
+                t_after_air = (self.g_zone[z_idxs] * tz_a + self._q_dist[z_idxs] + c_air_act * t_sup) / (
+                    self.g_zone[z_idxs] + c_air_act
+                )
+                need_temper = (~want_heat) & (~want_pcool) & (t_after_air < lo_a + 0.22) & (not hot_no_heat)
+                q_reh = np.where(want_heat, np.maximum(0.0, q_req - c_air_act * (t_sup - t_tgt_h[z_idxs])), 0.0)
+                if np.any(need_temper):
+                    q_tmp = (
+                        self.g_zone[z_idxs] * (lo_a + 0.30 - tz_a)
+                        - self._q_dist[z_idxs]
+                        - c_air_act * (t_sup - (lo_a + 0.30))
                     )
-                elif arctic_boost and raw_cold_ahu > 2.0:
-                    max_p_pa = min(self.press_bounds[1], p.heat_press_emerg_pa + p.arctic_heat_press_extra_pa * arctic_w)
-                elif raw_cold_ahu > 2.0:
-                    max_p_pa = p.heat_press_emerg_pa
-                elif arctic_boost:
-                    max_p_pa = p.heat_press_max_pa + p.arctic_heat_press_extra_pa * arctic_w
-                else:
-                    max_p_pa = p.heat_press_max_pa
-                p_act = min(p_act, self._norm_action(max_p_pa, self.press_bounds[0], self.press_bounds[1]))
+                    q_reh = np.where(need_temper, np.maximum(0.0, q_tmp), q_reh)
+                q_reh = np.minimum(q_reh, c_air_act * np.maximum(0.0, min(_T_DIS_MAX, max(t_water_k, 314.0)) - t_sup))
+
+                w_gap = max(5.0, max(t_water_k, 325.0 - 10.0 * arctic_w) - t_sup)
+                for idx_loc, z_g in enumerate(z_idxs):
+                    d_idx = self.zone_damper_act_idx[z_g]
+                    if d_idx >= 0:
+                        continuous[d_idx] = self._norm_action(float(d_frac[idx_loc]), self.damper_bounds[0], self.damper_bounds[1])
+                    ca_val = float(c_air_act[idx_loc])
+                    self._prev_c_air[z_g] = ca_val
+                    self._prev_t_sup[z_g] = t_sup
+                    qr_val = float(q_reh[idx_loc])
+                    if qr_val > 50.0:
+                        any_reheat = True
+                        kv_req = min(1.0, qr_val / max(1.0, ca_val * w_gap)) * ca_val / _WATER_KV_FACTOR
+                        kv_req_all.append(kv_req)
+                        kv_zone_map.append((int(z_g), kv_req, ca_val, t_sup))
+                    else:
+                        r_idx = self.zone_reheat_act_idx[z_g]
+                        if r_idx >= 0:
+                            continuous[r_idx] = -1.0
+
+                continuous[ctrl["temp_idx"]] = 1.0
+                if ctrl["pressure_idx"] is not None:
+                    continuous[ctrl["pressure_idx"]] = self._norm_action(p_pa, self.press_bounds[0], self.press_bounds[1])
+                if ctrl["recirc_idx"] is not None:
+                    continuous[ctrl["recirc_idx"]] = -1.0 if recirc_frac < 0.5 else 1.0
 
             else:
                 self._ahu_mode[k] = "cool"
-                p_frac = float(np.clip((max_c - p.press_start_cool_k) / max(0.1, p.press_span_cool_k), 0.0, 1.0))
-                p_act = 2.0 * p_frac - 1.0
-                max_p_pa = p.pre_press_cool_max_pa if is_pre else p.cool_press_max_pa
-                p_act = min(p_act, self._norm_action(max_p_pa, self.press_bounds[0], self.press_bounds[1]))
-                p_pa = max(
-                    200.0,
-                    self.press_bounds[0] + (p_act + 1.0) * 0.5 * (self.press_bounds[1] - self.press_bounds[0]),
+                q_req = self.g_zone[z_idxs] * (tz_a - t_tgt_c[z_idxs]) + self._q_dist[z_idxs]
+                q_max_safe = np.maximum(
+                    0.0, self.g_zone[z_idxs] * (tz_a - (lo_a + p.cool_req_floor_margin_k)) + self._q_dist[z_idxs]
                 )
+                q_req = np.minimum(q_req, q_max_safe)
+                want_cool = (tc_a > t_tgt_c[z_idxs]) & (q_req > 0.0)
+                if not np.any(want_cool):
+                    want_cool[int(np.argmax(tc_a - hi_a))] = True
+                    q_req = np.maximum(q_req, 200.0)
 
-                raw_sat = (hi_ref - p.sat_cool_offset_k) - p.sat_cool_gain * max_c
-                sat_floor = max(
-                    self.sat_bounds[0],
-                    p.sat_cool_floor_k,
-                    lo_ref - 4.5,
-                    t_min_ahu - p.sat_max_drop_below_min_zone_k,
-                )
-                if is_pre:
-                    sat_floor = max(sat_floor, p.sat_pre_floor_k)
-                target_sat = float(np.clip(raw_sat, sat_floor, hi_ref - 0.5))
+                p_cap_cool = min(self.press_bounds[1], p.pre_press_cool_max_pa if is_pre else p.cool_press_max_pa)
+                p_pa = 200.0
+                target_sat = float(self.sat_bounds[0])
+                v_req = np.zeros(len(z_idxs), dtype=np.float64)
+                for _ in range(2):
+                    c_min = 0.1 * vf_a * math.sqrt(p_pa / 2000.0) * _AIR_CP_RHO
+                    t_floor = lo_a + p.cool_min_room_margin_k
+                    sat_safe_z = (t_floor * (self.g_zone[z_idxs] + c_min) - self.g_zone[z_idxs] * tz_a - self._q_dist[z_idxs]) / np.maximum(
+                        1.0, c_min
+                    )
+                    sat_floor = max(
+                        self.sat_bounds[0],
+                        float(np.max(sat_safe_z[~want_cool])) if np.any(~want_cool) else self.sat_bounds[0],
+                    )
+                    target_sat = float(np.clip(min(sat_floor, float(np.min(hi_a)) - 1.5), self.sat_bounds[0], 295.0))
+                    v_req = np.where(want_cool, q_req / (_AIR_CP_RHO * np.maximum(2.0, t_tgt_c[z_idxs] - target_sat)), 0.0)
+                    p_need = 2000.0 * (float(np.max(v_req / vf_a)) ** 2)
+                    p_pa = float(np.clip(p_need, 200.0, p_cap_cool))
+
+                flow_scale = math.sqrt(p_pa / 2000.0)
+                d_frac = np.clip(v_req / (vf_a * flow_scale), 0.1, 1.0)
+                c_air_act = d_frac * vf_a * flow_scale * _AIR_CP_RHO
 
                 breakeven = p_pa * _ECON_K_PER_PA + p.econ_margin_k
                 if oat_k < t_ret - breakeven and (t_ret - oat_k) > 0.5:
-                    f_oa = float(np.clip((t_ret - target_sat) / (t_ret - oat_k), 0.0, 1.0))
-                    recirc_act = self._norm_action(1.0 - f_oa, self.recirc_bounds[0], self.recirc_bounds[1])
+                    f_oa = float(np.clip((t_ret - target_sat) / (t_ret - oat_k), 0.3, 1.0))
+                    recirc_cmd = 1.0 - f_oa
+                    recirc_act = self._norm_action(recirc_cmd, self.recirc_bounds[0], self.recirc_bounds[1])
                 else:
+                    recirc_cmd = 0.7
                     recirc_act = 1.0
-                sat_act = self._norm_action(target_sat, self.sat_bounds[0], self.sat_bounds[1])
 
-            continuous[ctrl["temp_idx"]] = float(sat_act)
-            if ctrl["pressure_idx"] is not None:
-                continuous[ctrl["pressure_idx"]] = float(p_act)
-            if ctrl["recirc_idx"] is not None:
-                continuous[ctrl["recirc_idx"]] = float(recirc_act)
+                eff_recirc = min(0.7, max(0.0, recirc_cmd))
+                t_mixed = eff_recirc * t_ret + (1.0 - eff_recirc) * oat_k
+                t_sup_act = min(t_mixed, target_sat)
 
-            d_heat_k = max(0.5, p.damper_heat_full_k - (p.arctic_damper_drop_k * arctic_w if arctic_boost else 0.0))
-            r_heat_k = max(0.5, p.reheat_full_k - (p.arctic_reheat_drop_k * arctic_w if arctic_boost else 0.0))
-            for z_g in z_idxs:
-                hz = float(heat_need[z_g])
-                cz = float(cool_need[z_g])
-                if is_heating_dom:
-                    if hz > 0.0:
-                        d_frac = float(np.clip(hz / max(0.1, d_heat_k), 0.0, 1.0))
-                        allow_reh = (oat_k <= p.hot_no_heat_oat_k) or (float(raw_cold[z_g]) >= p.hot_emerg_cold_k)
-                        r_frac = float(np.clip(hz / max(0.1, r_heat_k), 0.0, 1.0)) if allow_reh else 0.0
-                        if r_frac > 0.03:
-                            any_reheat = True
-                            reheat_demands.append(hz)
-                    elif cz > 0.0:
-                        d_frac = float(np.clip(cz / max(0.1, p.damper_mix_cool_full_k), 0.0, 1.0))
-                        r_frac = 0.0
-                    else:
-                        d_frac = 0.0
-                        r_frac = 0.0
-                else:
-                    if cz > 0.0:
-                        d_frac = float(np.clip(cz / max(0.1, p.damper_cool_full_k), 0.0, 1.0))
-                        r_frac = 0.0
-                    else:
-                        d_frac = 0.0
-                        r_frac = 0.0
+                continuous[ctrl["temp_idx"]] = self._norm_action(target_sat, self.sat_bounds[0], self.sat_bounds[1])
+                if ctrl["pressure_idx"] is not None:
+                    continuous[ctrl["pressure_idx"]] = self._norm_action(p_pa, self.press_bounds[0], self.press_bounds[1])
+                if ctrl["recirc_idx"] is not None:
+                    continuous[ctrl["recirc_idx"]] = recirc_act
 
-                d_idx = self.zone_damper_act_idx[z_g]
-                if d_idx >= 0:
-                    continuous[d_idx] = self._norm_action(d_frac, self.damper_bounds[0], self.damper_bounds[1])
-                r_idx = self.zone_reheat_act_idx[z_g]
-                if r_idx >= 0:
-                    continuous[r_idx] = self._norm_action(r_frac, self.reheat_bounds[0], self.reheat_bounds[1])
+                for idx_loc, z_g in enumerate(z_idxs):
+                    d_idx = self.zone_damper_act_idx[z_g]
+                    if d_idx >= 0:
+                        continuous[d_idx] = self._norm_action(float(d_frac[idx_loc]), self.damper_bounds[0], self.damper_bounds[1])
+                    r_idx = self.zone_reheat_act_idx[z_g]
+                    if r_idx >= 0:
+                        continuous[r_idx] = -1.0
+                    self._prev_c_air[z_g] = float(c_air_act[idx_loc])
+                    self._prev_t_sup[z_g] = t_sup_act
 
         if any_reheat:
             if 0 <= self.water_discrete_idx < self.n_discrete:
                 discrete[self.water_discrete_idx] = 1
-            max_dem = max(reheat_demands)
-            mean_h_all = float(np.mean(heat_need)) if len(heat_need) > 0 else 0.0
-            global_raw_cold = float(np.max(raw_cold)) if len(raw_cold) > 0 else 0.0
-            h_dem = 0.5 * max_dem + 0.5 * mean_h_all
-            arctic_hws = (arctic_w > 0.0) and (
-                global_raw_cold > p.arctic_cold_k or (is_pre and max_dem > p.arctic_pre_max_h_k)
-            )
+            dp_min = max(p.water_dp_min_bar, self.water_dp_bounds[0])
+            dp_bar = float(np.clip((max(kv_req_all) * p.water_valve_safety_mult) ** 2, dp_min, self.water_dp_bounds[1]))
+            sqrt_dp = math.sqrt(dp_bar)
+            tot_reh_est = 0.0
+            for z_g, kv_req, ca_val, t_sup in kv_zone_map:
+                r_frac = float(np.clip(kv_req * p.water_valve_safety_mult / max(1e-4, sqrt_dp), 0.0, 1.0))
+                r_idx = self.zone_reheat_act_idx[z_g]
+                if r_idx >= 0:
+                    continuous[r_idx] = self._norm_action(r_frac, self.reheat_bounds[0], self.reheat_bounds[1])
+                eff = min(1.0, _WATER_KV_FACTOR * r_frac * sqrt_dp / max(1.0, ca_val))
+                gap = t_water_k - t_sup
+                if gap > 0.0:
+                    eff = min(eff, max(0.0, _T_DIS_MAX - t_sup) / gap)
+                    act_qr = eff * ca_val * gap
+                else:
+                    act_qr = 0.0
+                self._prev_reh_w[z_g] = act_qr
+                tot_reh_est += act_qr
+            self._est_reheat_w = 0.7 * self._est_reheat_w + 0.3 * max(1000.0, tot_reh_est)
 
-            cold_boost = (0.25 if oat_k < 273.15 else 0.0) + (0.25 if global_raw_cold > 1.0 else 0.0)
-            w_frac = float(np.clip(h_dem / max(0.1, p.water_temp_full_k) + cold_boost, 0.0, 1.0))
-            w_max = (
-                min(self.water_temp_bounds[1], p.water_temp_max_heat_k + p.arctic_water_temp_extra_k * arctic_w)
-                if arctic_hws
-                else p.water_temp_max_heat_k
-            )
-            t_water_sp = p.water_temp_min_heat_k + (w_max - p.water_temp_min_heat_k) * w_frac
-
-            if (
-                cmode_now
-                and hod_float >= float(self.evening_start_hour) - p.evening_harvest_hours
-                and (t_water_k > 316.0 or global_raw_cold < 0.25)
-            ):
-                t_water_sp = self.water_temp_bounds[0]
-
-            dp_frac = float(
-                np.clip(h_dem / max(0.1, p.water_dp_full_k) + (0.35 * arctic_w if arctic_hws else 0.0), 0.0, 1.0)
-            )
-            dp_max = (
-                min(self.water_dp_bounds[1], p.water_dp_max_bar + p.arctic_water_dp_extra_bar * arctic_w)
-                if arctic_hws
-                else p.water_dp_max_bar
-            )
-            dp_bar = p.water_dp_min_bar + (dp_max - p.water_dp_min_bar) * dp_frac
+            t_water_sp = min(self.water_temp_bounds[1], p.water_temp_heat_k + p.arctic_water_temp_extra_k * arctic_w)
+            if cmode_now:
+                rem_sec = max(0.0, (float(self.evening_start_hour) - hod_float) * 3600.0)
+                harvest_floor = max(self.water_temp_bounds[0] + 3.5, 314.0)
+                harvest_sec = min(
+                    p.evening_harvest_max_sec,
+                    _TANK_CAP_J_PER_K * max(0.0, t_water_k - harvest_floor) / max(5000.0, self._est_reheat_w),
+                )
+                if rem_sec <= harvest_sec and t_water_k > harvest_floor - 0.5:
+                    t_water_sp = self.water_temp_bounds[0]
 
             if self.water_temp_idx is not None:
                 continuous[self.water_temp_idx] = self._norm_action(
@@ -1635,10 +1771,9 @@ class TeamV2Core:
             if 0 <= self.water_discrete_idx < self.n_discrete:
                 discrete[self.water_discrete_idx] = 0
             if self.water_temp_idx is not None:
+                t_prewarm = min(self.water_temp_bounds[1], p.water_temp_heat_k + p.arctic_water_temp_extra_k * arctic_w)
                 continuous[self.water_temp_idx] = self._norm_action(
-                    min(self.water_temp_bounds[1], 338.0 + 10.0 * arctic_w),
-                    self.water_temp_bounds[0],
-                    self.water_temp_bounds[1],
+                    t_prewarm, self.water_temp_bounds[0], self.water_temp_bounds[1]
                 )
             if self.water_pressure_idx is not None:
                 continuous[self.water_pressure_idx] = -1.0
@@ -1715,7 +1850,7 @@ def _load_v4_sub_model(
 
 
 class SubmissionPolicy(Policy):
-    """Phiên bản nộp bài v5.0 / v4.4: TeamV2/TeamV1 + Spatio-Temporal GNN + Dual-Regime + Thermo Guard + Climate Router."""
+    """Phiên bản nộp bài v5.2 / v4.4: TeamV2 (v3.0 MPC)/TeamV1 + Spatio-Temporal GNN + Dual-Regime + Thermo Guard + Climate Router."""
 
     _logged_ckpt = False
 
@@ -1776,7 +1911,7 @@ class SubmissionPolicy(Policy):
                 loaded_mae = info["val_mae"]
                 mae_str = f"{float(loaded_mae):.5f}" if isinstance(loaded_mae, (int, float)) else "?"
                 print(
-                    f"[SubmissionPolicy v5.0] Loaded {ckpt_path} | base={self.base_policy_name} | ver={info['ver']} | iter={info['iter']} | "
+                    f"[SubmissionPolicy v5.2] Loaded {ckpt_path} | base={self.base_policy_name} | ver={info['ver']} | iter={info['iter']} | "
                     f"val_mae={mae_str} | dual_regime={info['dual_regime']} | safety_guard={self.model.safety_guard} | "
                     f"thermo_guard={self.model.thermo_guard} | residual_scale={self.model.residual_scale:.2f} | "
                     f"unlock_discrete={self.unlock_discrete} | cold_route={cold_route_desc} | has_weights={self.has_weights}"
@@ -1787,7 +1922,7 @@ class SubmissionPolicy(Policy):
                     )
             else:
                 print(
-                    f"[SubmissionPolicy v5.0] Chua nap duoc trong so tuong thich (path={ckpt_path}) "
+                    f"[SubmissionPolicy v5.2] Chua nap duoc trong so tuong thich (path={ckpt_path}) "
                     f"-> dang chay thuan {self.base_policy_name} (has_weights=False)!"
                 )
 

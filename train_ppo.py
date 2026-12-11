@@ -866,20 +866,55 @@ def ppo_bptt_update(
     mask_raw_l2: bool = False,
     normalize_active_policy: bool = False,
 ) -> tuple[float, float, float]:
-    """Cập nhật Clipped PPO ổn định v5.1/v4.3b (Per-worker Adv norm + masked L2 + active-step normalization)."""
+    """Cập nhật Clipped PPO ổn định v5.2/v4.4 (Active-step Per-worker Adv norm + masked L2 + batch-consistent active denom)."""
     model.train()
     for tr in worker_trajs:
         if not tr:
             continue
-        tr_advs = np.array([s["adv"] for s in tr], dtype=np.float32)
-        tr_mean = float(tr_advs.mean())
-        tr_std = max(float(tr_advs.std()), float(adv_std_floor))
-        for s in tr:
-            s["norm_adv"] = float(np.clip((s["adv"] - tr_mean) / tr_std, -5.0, 5.0))
+        if normalize_active_policy:
+            active_flags = [
+                bool(np.any(s["act_ahu_disc"] > 0.5) or (s["act_hws_disc"] > 0.5))
+                for s in tr
+            ]
+            active_advs = np.array(
+                [s["adv"] for s, act in zip(tr, active_flags) if act], dtype=np.float32
+            )
+            if active_advs.size > 0:
+                tr_mean = float(active_advs.mean())
+                tr_std = max(float(active_advs.std()), float(adv_std_floor))
+                for s, act in zip(tr, active_flags):
+                    s["norm_adv"] = (
+                        float(np.clip((s["adv"] - tr_mean) / tr_std, -5.0, 5.0))
+                        if act
+                        else 0.0
+                    )
+            else:
+                for s in tr:
+                    s["norm_adv"] = 0.0
+        else:
+            tr_advs = np.array([s["adv"] for s in tr], dtype=np.float32)
+            tr_mean = float(tr_advs.mean())
+            tr_std = max(float(tr_advs.std()), float(adv_std_floor))
+            for s in tr:
+                s["norm_adv"] = float(np.clip((s["adv"] - tr_mean) / tr_std, -5.0, 5.0))
 
     raw_sequences = split_into_bptt_sequences(worker_trajs, seq_len=seq_len)
     packed_sequences = [pack_bptt_sequence(seq, device) for seq in raw_sequences]
     seq_indices = list(range(len(packed_sequences)))
+
+    if normalize_active_policy:
+        total_batch_steps = sum(int(pseq["len"]) for pseq in packed_sequences)
+        total_batch_active = sum(
+            int(
+                ((pseq["act_ahu_disc_seq"] > 0.5).any(dim=-1) | (pseq["act_hws_disc_seq"] > 0.5))
+                .sum()
+                .item()
+            )
+            for pseq in packed_sequences
+        )
+        batch_active_frac = max(0.10, float(total_batch_active) / float(max(1, total_batch_steps)))
+    else:
+        batch_active_frac = 1.0
 
     policy_losses: list[float] = []
     value_losses: list[float] = []
@@ -889,6 +924,8 @@ def ppo_bptt_update(
     for _ in range(ppo_epochs):
         random.shuffle(seq_indices)
         epoch_kls: list[float] = []
+        ep_kl_sum = 0.0
+        ep_kl_cnt = 0
         for mb_idx, start in enumerate(range(0, len(seq_indices), seqs_per_minibatch)):
             mb_seq_ids = seq_indices[start : start + seqs_per_minibatch]
             p_loss_acc = torch.zeros((), device=device)
@@ -896,7 +933,17 @@ def ppo_bptt_update(
             ent_acc = torch.zeros((), device=device)
             disc_kl_acc = torch.zeros((), device=device)
             raw_l2_acc = torch.zeros((), device=device)
+            ahu_l2_num = torch.zeros((), device=device)
+            ahu_l2_den = torch.zeros((), device=device)
+            wat_l2_num = torch.zeros((), device=device)
+            wat_l2_den = torch.zeros((), device=device)
+            zd_l2_num = torch.zeros((), device=device)
+            zd_l2_den = torch.zeros((), device=device)
+            zr_l2_num = torch.zeros((), device=device)
+            zr_l2_den = torch.zeros((), device=device)
             mb_kls: list[float] = []
+            mb_kl_sum = 0.0
+            mb_kl_cnt = 0
             step_count = 0
             active_step_count = 0
 
@@ -960,25 +1007,24 @@ def ppo_bptt_update(
                 if mask_raw_l2:
                     dtype_r = out["ahu_raw_mean"].dtype
                     free_ahu_f = (ahu_on_mask.unsqueeze(-1) & (~out["guard_ahu_cont"])).to(dtype_r)
-                    ahu_l2 = (out["ahu_raw_mean"].pow(2) * free_ahu_f).sum() / free_ahu_f.sum().clamp(min=1.0)
+                    ahu_l2_num = ahu_l2_num + (out["ahu_raw_mean"].pow(2) * free_ahu_f).sum()
+                    ahu_l2_den = ahu_l2_den + free_ahu_f.sum()
                     hws_f = hws_on_mask.to(dtype_r)
-                    wat_l2 = (out["water_raw_mean"].pow(2).mean(dim=-1) * hws_f).sum() / hws_f.sum().clamp(min=1.0)
+                    wat_l2_num = wat_l2_num + (out["water_raw_mean"].pow(2).mean(dim=-1) * hws_f).sum()
+                    wat_l2_den = wat_l2_den + hws_f.sum()
                     za_f = ahu_on_mask[:, pseq["zone_to_ahu"]].to(dtype_r)
-                    zd_l2 = (out["zone_raw_mean"][:, :, 0].pow(2) * za_f).sum() / za_f.sum().clamp(min=1.0)
+                    zd_l2_num = zd_l2_num + (out["zone_raw_mean"][:, :, 0].pow(2) * za_f).sum()
+                    zd_l2_den = zd_l2_den + za_f.sum()
                     if out["zone_raw_mean"].size(1) > 0:
-                        zr_l2 = (out["zone_raw_mean"][:, :, 1].pow(2).mean(dim=-1) * hws_f).sum() / hws_f.sum().clamp(
-                            min=1.0
-                        )
-                    else:
-                        zr_l2 = out["water_raw_mean"].new_zeros(())
-                    raw_l2 = (ahu_l2 + wat_l2 + 0.5 * (zd_l2 + zr_l2)) / 3.0
+                        zr_l2_num = zr_l2_num + (out["zone_raw_mean"][:, :, 1].pow(2).mean(dim=-1) * hws_f).sum()
+                        zr_l2_den = zr_l2_den + hws_f.sum()
                 else:
                     raw_l2 = (
                         out["ahu_raw_mean"].pow(2).mean()
                         + out["water_raw_mean"].pow(2).mean()
                         + out["zone_raw_mean"].pow(2).mean()
                     ) / 3.0
-                raw_l2_acc = raw_l2_acc + raw_l2
+                    raw_l2_acc = raw_l2_acc + raw_l2
 
                 if unlock_discrete:
                     dtype = pseq["act_ahu_raw_seq"].dtype
@@ -1006,10 +1052,13 @@ def ppo_bptt_update(
                 with torch.no_grad():
                     kl_per_step = (ratio - 1.0) - log_ratio
                     if normalize_active_policy:
-                        if active_steps_mask.any():
-                            approx_kl = float(kl_per_step[active_steps_mask].mean().item())
-                            mb_kls.append(approx_kl)
-                            epoch_kls.append(approx_kl)
+                        n_act_seq = int(active_steps_mask.sum().item())
+                        if n_act_seq > 0:
+                            seq_kl_sum = float(kl_per_step[active_steps_mask].sum().item())
+                            mb_kl_sum += seq_kl_sum
+                            mb_kl_cnt += n_act_seq
+                            ep_kl_sum += seq_kl_sum
+                            ep_kl_cnt += n_act_seq
                     else:
                         approx_kl = float(kl_per_step.mean().item())
                         mb_kls.append(approx_kl)
@@ -1017,13 +1066,29 @@ def ppo_bptt_update(
 
                 step_count += int(pseq["len"])
 
-            p_denom = float(max(1, active_step_count))
+            if normalize_active_policy:
+                p_denom = max(1.0, float(step_count) * batch_active_frac)
+            else:
+                p_denom = float(max(1, step_count))
             v_denom = float(max(1, step_count))
             mb_count = float(max(1, len(mb_seq_ids)))
+            if mask_raw_l2:
+                raw_l2_term = (
+                    ahu_l2_num / ahu_l2_den.clamp(min=1.0)
+                    + wat_l2_num / wat_l2_den.clamp(min=1.0)
+                    + 0.5
+                    * (
+                        zd_l2_num / zd_l2_den.clamp(min=1.0)
+                        + zr_l2_num / zr_l2_den.clamp(min=1.0)
+                    )
+                ) / 3.0
+            else:
+                raw_l2_term = raw_l2_acc / mb_count
+
             loss = (
                 (p_loss_acc - 0.002 * ent_acc + 0.02 * disc_kl_acc) / p_denom
                 + 0.5 * v_loss_acc / v_denom
-                + float(raw_l2_coef) * raw_l2_acc / mb_count
+                + float(raw_l2_coef) * raw_l2_term
             )
 
             optimizer.zero_grad()
@@ -1031,21 +1096,35 @@ def ppo_bptt_update(
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
             optimizer.step()
 
-            policy_losses.append(float((p_loss_acc / p_denom).item()))
+            if not normalize_active_policy:
+                policy_losses.append(float((p_loss_acc / p_denom).item()))
+            elif active_step_count > 0:
+                policy_losses.append(float((p_loss_acc / float(active_step_count)).item()))
             value_losses.append(float((v_loss_acc / v_denom).item()))
 
-            mb_kl = float(np.mean(mb_kls)) if mb_kls else 0.0
-            running_ep_kl = float(np.mean(epoch_kls)) if epoch_kls else 0.0
+            if normalize_active_policy:
+                mb_kl = (mb_kl_sum / mb_kl_cnt) if mb_kl_cnt >= 8 else 0.0
+                running_ep_kl = (ep_kl_sum / ep_kl_cnt) if ep_kl_cnt >= 16 else 0.0
+            else:
+                mb_kl = float(np.mean(mb_kls)) if mb_kls else 0.0
+                running_ep_kl = float(np.mean(epoch_kls)) if epoch_kls else 0.0
             if target_kl > 0.0 and (mb_kl > 1.5 * target_kl or (mb_idx >= 3 and running_ep_kl > target_kl)):
                 stop_early = True
                 break
 
-        mean_ep_kl = float(np.mean(epoch_kls)) if epoch_kls else 0.0
+        if normalize_active_policy:
+            mean_ep_kl = (ep_kl_sum / ep_kl_cnt) if ep_kl_cnt > 0 else 0.0
+        else:
+            mean_ep_kl = float(np.mean(epoch_kls)) if epoch_kls else 0.0
         kl_list.append(mean_ep_kl)
         if stop_early or (target_kl > 0.0 and mean_ep_kl > target_kl):
             break
 
-    return float(np.mean(policy_losses)), float(np.mean(value_losses)), float(np.mean(kl_list))
+    return (
+        float(np.mean(policy_losses)) if policy_losses else 0.0,
+        float(np.mean(value_losses)) if value_losses else 0.0,
+        float(np.mean(kl_list)) if kl_list else 0.0,
+    )
 
 
 def build_optimizer(
@@ -1138,14 +1217,14 @@ def _save_ckpt(path: Path, payload: dict[str, Any]) -> None:
 def main() -> None:
     wall_start = time.time()
     parser = argparse.ArgumentParser(
-        description="Train Spatio-Temporal Hybrid GNN-GRU v5.0 / v4.4 with Parallel PPO"
+        description="Train Spatio-Temporal Hybrid GNN-GRU v5.2 / v4.4 with Parallel PPO"
     )
     parser.add_argument(
         "--base-policy",
         type=str,
         choices=["team_v1", "team_v2"],
         default="team_v2",
-        help="Chính sách nền cho PPO Residual (mặc định team_v2 = v5.0; team_v1 = v4.4)",
+        help="Chính sách nền cho PPO Residual (mặc định team_v2 = v5.2; team_v1 = v4.4)",
     )
     parser.add_argument(
         "--val-preset",
@@ -1165,7 +1244,7 @@ def main() -> None:
     parser.add_argument("--rollout-steps", type=int, default=576, help="Số bước mỗi Worker mỗi vòng (576 = 2 ngày)")
     parser.add_argument(
         "--stagger-days", type=float, default=2.0,
-        help="Worker w chạy trước w x N ngày bằng TeamV1 -> các worker lệch pha ngày trong tuần",
+        help="Worker w chạy trước w x N ngày bằng Base Policy -> các worker lệch pha ngày trong tuần",
     )
     parser.add_argument("--hidden-dim", type=int, default=96)
     parser.add_argument("--seq-len", type=int, default=32, help="Độ dài chuỗi BPTT cho GRU (32 = 160 phút)")
@@ -1174,12 +1253,22 @@ def main() -> None:
         "--residual-scale",
         type=float,
         default=None,
-        help="Biên độ tinh chỉnh tối đa quanh TeamV1 (mặc định 0.45 cho train mới, hoặc giữ nguyên theo checkpoint khi resume)",
+        help="Biên độ tinh chỉnh tối đa quanh Base Policy (mặc định: 0.30 cho team_v2, 0.45 cho team_v1, hoặc giữ theo checkpoint khi resume)",
     )
-    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Learning rate đỉnh của AdamW (mặc định: 8e-5 cho team_v2; 2e-4 cho team_v1)",
+    )
     parser.add_argument("--lr-min-frac", type=float, default=0.15, help="LR cuối = lr x frac")
     parser.add_argument("--ppo-epochs", type=int, default=3)
-    parser.add_argument("--target-kl", type=float, default=0.015, help="Ngưỡng phanh sớm approx_kl của PPO")
+    parser.add_argument(
+        "--target-kl",
+        type=float,
+        default=None,
+        help="Ngưỡng phanh sớm approx_kl của PPO (mặc định: 0.012 cho team_v2; 0.015 cho team_v1)",
+    )
     parser.add_argument(
         "--gamma", type=float, default=0.98,
         help="Hệ số chiết khấu GAE (0.98 ~ 4h; thử 0.99 ~ 8h trên phiên riêng)",
@@ -1334,13 +1423,20 @@ def main() -> None:
         except Exception:
             preloaded_ckpt = None
 
+    base_lr = float(args.lr) if args.lr is not None else (8e-5 if base_policy_name == "team_v2" else 2e-4)
+    target_kl = (
+        float(args.target_kl)
+        if args.target_kl is not None
+        else (0.012 if base_policy_name == "team_v2" else 0.015)
+    )
+
     model = ResidualHeteroGNN(
         hidden_dim=args.hidden_dim,
         safety_guard=args.safety_guard,
         dual_regime=dual_regime,
         thermo_guard=thermo_guard,
     ).to(device)
-    optimizer = build_optimizer(model, lr=args.lr, weight_decay=1e-4)
+    optimizer = build_optimizer(model, lr=base_lr, weight_decay=1e-4)
 
     if train_ckpt_f is not None and preloaded_ckpt is not None:
         try:
@@ -1393,10 +1489,10 @@ def main() -> None:
     elif ckpt_residual_scale is not None:
         residual_scale = ckpt_residual_scale
     else:
-        residual_scale = 0.35 if base_policy_name == "team_v2" else 0.45
+        residual_scale = 0.30 if base_policy_name == "team_v2" else 0.45
     model.residual_scale = residual_scale
 
-    ver_str = "5.1" if base_policy_name == "team_v2" else "4.4"
+    ver_str = "5.2" if base_policy_name == "team_v2" else "4.4"
     base_label = "TeamV2" if base_policy_name == "team_v2" else "TeamV1"
     adv_std_floor = (
         float(args.adv_std_floor)
@@ -1435,8 +1531,8 @@ def main() -> None:
             print(f"Lưu ý: không đọc được metadata best_ckpt ({exc}), sẽ đo lại từ đầu phiên.")
 
     for g in optimizer.param_groups:
-        g["lr"] = args.lr
-    lr_min = args.lr * args.lr_min_frac
+        g["lr"] = base_lr
+    lr_min = base_lr * args.lr_min_frac
 
     # Dịch hạt giống chia kịch bản theo số vòng đã học ở phiên trước để Worker học tiếp kịch bản mới
     iters_per_scen = max(1, 8640 // max(1, args.rollout_steps))
@@ -1459,7 +1555,7 @@ def main() -> None:
         f"=== Huấn luyện v{ver_str} (base={base_policy_name}) | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
         f"| Guard: {args.safety_guard} | dual_regime={dual_regime} | thermo_guard={thermo_guard} "
         f"| rs={residual_scale:.2f} | seq_len={args.seq_len} "
-        f"| gamma={args.gamma:g} v_clip={v_clip:g} kl={args.target_kl:g} ema={args.ema_decay:g} "
+        f"| lr={base_lr:.1e} gamma={args.gamma:g} v_clip={v_clip:g} kl={target_kl:g} ema={args.ema_decay:g} "
         f"| adv_flr={adv_std_floor:g} l2={raw_l2_coef:g} abs_tol={gate_abs_tol:g} ==="
     )
     print(
@@ -1518,7 +1614,7 @@ def main() -> None:
                     f"(Bật/Tắt + Liên tục, rào an toàn={args.safety_guard}, rs={residual_scale:.2f}) <<<\n",
                     flush=True,
                 )
-            lr_now = lr_min + 0.5 * (args.lr - lr_min) * (1.0 + math.cos(math.pi * prog))
+            lr_now = lr_min + 0.5 * (base_lr - lr_min) * (1.0 + math.cos(math.pi * prog))
             for g in optimizer.param_groups:
                 g["lr"] = lr_now
 
@@ -1538,7 +1634,7 @@ def main() -> None:
                 ppo_epochs=args.ppo_epochs,
                 seq_len=args.seq_len,
                 seqs_per_minibatch=args.seqs_per_minibatch,
-                target_kl=args.target_kl,
+                target_kl=target_kl,
                 v_clip=v_clip,
                 v_beta=v_beta,
                 adv_std_floor=adv_std_floor,
@@ -1575,6 +1671,8 @@ def main() -> None:
                 "dual_regime": bool(dual_regime),
                 "thermo_guard": bool(thermo_guard),
                 "residual_scale": float(residual_scale),
+                "lr": float(base_lr),
+                "target_kl": float(target_kl),
                 "gamma": float(args.gamma),
                 "ema_decay": float(args.ema_decay),
                 "ema_step": int(ema_step),
