@@ -345,7 +345,7 @@ def _load_v4_diag_model(
     guard_mode: str,
     thermo_mode: str,
     rs_override: float | None,
-) -> tuple[Any, bool, Any]:
+) -> tuple[Any, bool, str, Any]:
     from smart_buildings.ml.residual_gnn import ResidualHeteroGNN
 
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -355,12 +355,14 @@ def _load_v4_diag_model(
         ckpt_guard = bool(raw.get("safety_guard", False))
         ckpt_thermo = bool(raw.get("thermo_guard", False))
         ckpt_rs = float(raw.get("residual_scale", 1.0))
+        ckpt_base = str(raw.get("base_policy", "team_v1")).lower()
     else:
         sd = raw
         ckpt_unlock = True
         ckpt_guard = False
         ckpt_thermo = False
         ckpt_rs = 1.0
+        ckpt_base = str(raw.get("base_policy", "team_v1")).lower() if isinstance(raw, dict) else "team_v1"
     is_dual = isinstance(sd, dict) and "ahu_heat_head.0.weight" in sd
     eff_guard = ckpt_guard if guard_mode == "ckpt" else (guard_mode == "on")
     eff_thermo = ckpt_thermo if thermo_mode == "ckpt" else (thermo_mode == "on")
@@ -374,7 +376,7 @@ def _load_v4_diag_model(
     )
     model.load_state_dict(sd, strict=True)
     model.eval()
-    return model, ckpt_unlock, raw
+    return model, ckpt_unlock, ckpt_base, raw
 
 
 def _run_diag_job(
@@ -456,13 +458,19 @@ def _run_diag_job(
         n_disc = int(meta["n_discrete_action"])
         water_disc_idx = n_disc - 1
     elif kind == "v4":
-        base_policy = TeamV1Policy(meta, action_spec)
+        model, ckpt_unlock, ckpt_base, _ = _load_v4_diag_model(
+            ckpt_path, guard_mode, thermo_mode, rs_override
+        )
+        if ckpt_base == "team_v2":
+            from smart_buildings.baselines.team_v2 import TeamV2Policy
+            base_policy = TeamV2Policy(meta, action_spec)
+        else:
+            base_policy = TeamV1Policy(meta, action_spec)
         extractor = BuildingGraphExtractor(meta)
-        model, ckpt_unlock, _ = _load_v4_diag_model(ckpt_path, guard_mode, thermo_mode, rs_override)
         unlock_discrete = ckpt_unlock if unlock_mode == "ckpt" else (unlock_mode == "on")
         h_global, h_ahu = model.init_hidden(extractor.n_ahu, device="cpu")
         if cold_fb_mode == "ckpt" and cold_ckpt_path:
-            cold_model, c_unlock, _ = _load_v4_diag_model(
+            cold_model, c_unlock, _, _ = _load_v4_diag_model(
                 cold_ckpt_path, guard_mode, thermo_mode, rs_override
             )
             cold_unlock_discrete = c_unlock if unlock_mode == "ckpt" else (unlock_mode == "on")
