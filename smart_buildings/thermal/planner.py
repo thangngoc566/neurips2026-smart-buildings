@@ -17,29 +17,33 @@ def copy_action(action):
 
 
 def clock(adapter, obs):
-    fields = adapter.decode_observation(obs)
+    return _clock_from_native(adapter, adapter.native_observation(obs))
+
+
+def _clock_from_native(adapter, native):
     values = []
     for prefix, period in (("hod", 24), ("dow", 7)):
-        sine, cosine = fields.get(f"{prefix}_sin_000"), fields.get(f"{prefix}_cos_000")
+        sine, cosine = (adapter.field_indices.get(f"{prefix}_{part}_000") for part in ("sin", "cos"))
         if sine is None or cosine is None:
             return None
-        values.append(float((np.arctan2(sine, cosine) % (2 * np.pi)) * period / (2 * np.pi)))
+        values.append(float((np.arctan2(native[sine], native[cosine]) % (2 * np.pi)) * period / (2 * np.pi)))
     return values[0], int(np.floor(values[1] + 1e-6)) % 7
 
 
 def comfort_penalty(adapter, obs, metadata):
     """Occupancy/schedule approximation used as a conservative planning guard."""
-    decoded = adapter.decode_observation(obs)
-    if "comfort_mode_now" in decoded and decoded["comfort_mode_now"] < 0.5:
+    native = adapter.native_observation(obs)
+    comfort_index = adapter.field_indices.get("comfort_mode_now")
+    if comfort_index is not None and native[comfort_index] < 0.5:
         return 0.0
-    now = clock(adapter, obs)
+    now = _clock_from_native(adapter, native)
     if now is None:
         return 0.0
     hour, day = now
     if day >= 5 or not metadata["morning_start_hour"] <= hour < metadata["evening_start_hour"]:
         return 0.0
     low, high = map(float, metadata["comfort_temp_window"])
-    temperatures = adapter.zone_temperatures(obs)
+    temperatures = native[adapter._zone_indices]
     deviation = np.maximum(np.maximum(low - temperatures, temperatures - high), 0.0)
     scaled = deviation / 5.0
     losses = np.where(deviation <= 5.0, scaled, 1.0 + (scaled - 1.0) ** 2)
@@ -53,7 +57,8 @@ class CandidatePlanner:
                  damper_step=0.1, switch_penalty=0.0005,
                  change_penalty=0.0001, minimum_gain=0.0001, comfort_guard=True,
                  local_search=False, local_max_ahus=2, local_max_candidates=12,
-                 allow_off=True, rest_tolerance_k=0.25):
+                 allow_off=True, rest_tolerance_k=0.25,
+                 demand_water_reset=False, consistent_state_candidates=False):
         if isinstance(horizon, bool) or int(horizon) != horizon or not 1 <= horizon <= 24:
             raise ValueError("MPC horizon must be an integer in 1..24")
         scalars = (discount, correction_scale, pressure_step, temperature_step_k,
@@ -89,16 +94,33 @@ class CandidatePlanner:
         self.local_max_candidates = int(local_max_candidates)
         self.allow_off = bool(allow_off)
         self.rest_tolerance_k = float(rest_tolerance_k)
+        self.demand_water_reset = bool(demand_water_reset)
+        self.consistent_state_candidates = bool(consistent_state_candidates)
 
     @staticmethod
     def _change_native(adapter, continuous, index, field, *, offset=0.0, factor=1.0, minimum=None):
         native = float(adapter.native_action_value(field, continuous[index]))
-        constants = adapter._action_normalizers[field]
+        low, high, _, _ = adapter._action_transform(field)
         value = native * factor + offset
         if minimum is not None:
             value = max(value, minimum)
-        value = np.clip(value, constants["min_native_value"], constants["max_native_value"])
+        value = min(max(value, low), high)
         continuous[index] = adapter.normalized_action_value(field, value)
+
+    def _layout(self, adapter):
+        """Cache static layout indices, never observations or candidate actions."""
+        if getattr(self, "_layout_adapter", None) is not adapter:
+            self._layout_adapter = adapter
+            lookup = {zone: index for index, zone in enumerate(adapter.zone_ids)}
+            groups, actions = {}, {}
+            for ahu, roles in adapter.ahu_action_indices.items():
+                zones = adapter.ahu_zone_ids[ahu]
+                groups[ahu] = [lookup[z] for z in zones if z in lookup]
+                actions[ahu] = [index for role, index in roles.items() if role != "run"]
+                actions[ahu] += [index for zone in zones
+                                 for index in adapter.zone_action_indices.get(zone, {}).values()]
+            self._layout_cache = lookup, groups, actions
+        return self._layout_cache
 
     def candidates(self, adapter, obs, previous_obs, baseline, metadata):
         candidates = [("baseline", adapter.validate_action(baseline))]
@@ -109,7 +131,7 @@ class CandidatePlanner:
         comfort_low, comfort_high = map(float, metadata["comfort_temp_window"])
         low = np.where(np.isfinite(low), low, comfort_low)
         high = np.where(np.isfinite(high), high, comfort_high)
-        zone_index = {zone: index for index, zone in enumerate(adapter.zone_ids)}
+        zone_index, groups, _ = self._layout(adapter)
         now = clock(adapter, obs)
         before_work = now is not None and now[1] < 5 and metadata["morning_start_hour"] - 1 <= now[0] < metadata["morning_start_hour"]
         decoded = adapter.decode_observation(obs)
@@ -123,7 +145,7 @@ class CandidatePlanner:
             continuous, discrete = action["continuous_action"], action["discrete_action"]
             heating = False
             for ahu, roles in adapter.ahu_action_indices.items():
-                zones = [zone_index[z] for z in adapter.ahu_zone_ids[ahu] if z in zone_index]
+                zones = groups[ahu]
                 if not zones:
                     continue
                 cold = float(np.max(low[zones] - temperatures[zones]))
@@ -183,8 +205,14 @@ class CandidatePlanner:
     def _same_action(first, second):
         return all(np.array_equal(first[key], second[key]) for key in first)
 
-    def _coordinate_water(self, adapter, action):
-        """Keep the shared pump on if any running handler still uses reheat."""
+    def _coordinate_water(self, adapter, action, *, strong_recovery=False):
+        """Coordinate the shared pump, preserving a demand reset unless recovering.
+
+        The legacy path raises water temperature/pressure for every local
+        adjustment. Demand-reset mode keeps the incumbent water settings for
+        ordinary adjustments; preconditioning/assistance explicitly request
+        stronger recovery when a running handler actually uses reheat.
+        """
         needs_heat = False
         for ahu, roles in adapter.ahu_action_indices.items():
             if not action["discrete_action"][roles["run"]]:
@@ -197,7 +225,7 @@ class CandidatePlanner:
         water = adapter.water_action_indices
         if "run" in water:
             action["discrete_action"][water["run"]] = int(needs_heat)
-        if needs_heat:
+        if needs_heat and (not self.demand_water_reset or strong_recovery):
             for role, field, minimum in (("temperature", "supply_water_temperature_setpoint", 340.0),
                                          ("pressure", "differential_pressure_setpoint", 5.0)):
                 if role in water:
@@ -208,17 +236,17 @@ class CandidatePlanner:
         """Change one AHU and its own zones; coordinate the shared water loop."""
         roles = adapter.ahu_action_indices[ahu]
         zones = adapter.ahu_zone_ids[ahu]
-        indices = [index for role, index in roles.items() if role != "run"]
-        indices += [index for zone in zones for index in adapter.zone_action_indices.get(zone, {}).values()]
+        lookup, groups, action_indices = self._layout(adapter)
+        indices = action_indices[ahu]
         options = []
         for mode, template in self.candidates(adapter, obs, previous_obs, incumbent, metadata)[1:]:
             local = copy_action(incumbent)
             local["continuous_action"][indices] = template["continuous_action"][indices]
             local["discrete_action"][roles["run"]] = template["discrete_action"][roles["run"]]
-            options.append((mode, self._coordinate_water(adapter, local)))
+            options.append((mode, self._coordinate_water(
+                adapter, local, strong_recovery=mode == "precondition")))
 
-        lookup = {zone: index for index, zone in enumerate(adapter.zone_ids)}
-        positions = [lookup[zone] for zone in zones if zone in lookup]
+        positions = groups[ahu]
         if not positions:
             return options
         temperatures = adapter.zone_temperatures(obs)
@@ -260,7 +288,7 @@ class CandidatePlanner:
                         self._change_native(adapter, continuous, reheat, "reheat_valve_percentage_command", minimum=0.5)
                     else:
                         continuous[reheat] = -1.0
-            options.append(("assist", self._coordinate_water(adapter, assist)))
+            options.append(("assist", self._coordinate_water(adapter, assist, strong_recovery=True)))
         return options
 
     def _cost(self, model, adapter, current, obs, action, baseline, metadata):
@@ -280,17 +308,29 @@ class CandidatePlanner:
         total += self.change_penalty * float(np.mean((action["continuous_action"] - baseline["continuous_action"]) ** 2))
         return float(total)
 
-    def choose(self, model, adapter, obs, previous_obs, previous_action, baseline, metadata):
-        options = self.candidates(adapter, obs, previous_obs, baseline, metadata)
-        if self.correction_scale == 0 or len(options) == 1 and not self.local_search:
-            return copy_action(baseline), {"mode": "baseline", "candidate_count": 1, "predicted_costs": {}}
+    @staticmethod
+    def _estimate_current(model, adapter, obs, previous_obs, previous_action, baseline, metadata):
         pending = previous_action if previous_action is not None else baseline
         delayed = obs if previous_obs is None else with_time_context(adapter, obs, previous_obs)
         current, _ = model.predict_next(adapter, delayed, previous_obs, pending, metadata=metadata)
         # Temperature is delayed, whereas the clock/bands already describe now.
         # Estimating the pending thermal transition must not advance that clock
         # a second time before evaluating the action we are about to send.
-        current = with_time_context(adapter, current, obs)
+        return with_time_context(adapter, current, obs)
+
+    def choose(self, model, adapter, obs, previous_obs, previous_action, baseline, metadata):
+        current = None
+        if self.consistent_state_candidates and self.correction_scale != 0:
+            current = self._estimate_current(
+                model, adapter, obs, previous_obs, previous_action, baseline, metadata)
+            options = self.candidates(adapter, current, obs, baseline, metadata)
+        else:
+            options = self.candidates(adapter, obs, previous_obs, baseline, metadata)
+        if self.correction_scale == 0 or len(options) == 1 and not self.local_search:
+            return copy_action(baseline), {"mode": "baseline", "candidate_count": 1, "predicted_costs": {}}
+        if current is None:
+            current = self._estimate_current(
+                model, adapter, obs, previous_obs, previous_action, baseline, metadata)
         costs = {}
         actions = dict(options)
         for mode, action in options:
@@ -301,10 +341,10 @@ class CandidatePlanner:
             low, high = adapter.zone_bands(current)
             low = np.where(np.isfinite(low), low, float(metadata["comfort_temp_window"][0]))
             high = np.where(np.isfinite(high), high, float(metadata["comfort_temp_window"][1]))
-            lookup = {zone: i for i, zone in enumerate(adapter.zone_ids)}
+            lookup, groups, _ = self._layout(adapter)
             priorities = []
             for ahu, roles in adapter.ahu_action_indices.items():
-                group = [lookup[z] for z in adapter.ahu_zone_ids[ahu] if z in lookup]
+                group = groups[ahu]
                 if not group:
                     continue
                 deviation = max(float(np.max(low[group] - temperatures[group])),

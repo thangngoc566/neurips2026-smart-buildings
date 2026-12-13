@@ -36,6 +36,43 @@ def two_handlers():
 
 
 class AdaptiveTest(unittest.TestCase):
+    def test_confidence_gate_warms_up_then_rejects_harmful_corrections(self):
+        metadata, spec, obs, action = fixture()
+        action['discrete_action'][:] = 0
+        adapter, prior = BuildingAdapter(metadata, spec), toy_model()
+        model = AdaptiveThermalModel(prior, confidence_gate=True, gate_min_samples=16,
+                                     error_decay=0.5, forgetting=1.0)
+        following = obs.copy()
+        following[list(adapter.zone_temp_indices)] += 0.3 / 5.0
+        for _ in range(8):
+            model.observe(adapter, obs, obs, action, following)
+        self.assertFalse(model.trusted_zones().any())
+        np.testing.assert_array_equal(model.predict_delta(adapter, obs, obs, action),
+                                      prior.predict_delta(adapter, obs, obs, action))
+        for _ in range(72):
+            model.observe(adapter, obs, obs, action, following)
+        self.assertTrue(model.trusted_zones().all())
+        self.assertLess(np.mean(np.abs(model.predict_delta(adapter, obs, obs, action) - 0.3)), 0.03)
+        for _ in range(3):
+            model.observe(adapter, obs, obs, action, obs)
+        self.assertFalse(model.trusted_zones().any())
+        np.testing.assert_array_equal(model.predict_delta(adapter, obs, obs, action),
+                                      prior.predict_delta(adapter, obs, obs, action))
+
+    def test_imagined_predictions_do_not_update_confidence_gate(self):
+        metadata, spec, obs, action = fixture()
+        adapter = BuildingAdapter(metadata, spec)
+        model = AdaptiveThermalModel(toy_model(), confidence_gate=True)
+        model.observe(adapter, obs, obs, action, obs)
+        before = [x.copy() for x in (model.counts, model.prior_error_ewma, model.adapted_error_ewma)]
+        for _ in range(8):
+            model.predict_next(adapter, obs, obs, action, metadata)
+        for expected, actual in zip(before, (model.counts, model.prior_error_ewma, model.adapted_error_ewma)):
+            np.testing.assert_array_equal(expected, actual)
+        model.reset()
+        self.assertIsNone(model.prior_error_ewma)
+        self.assertEqual(len(model.trusted_zones()), 0)
+
     def test_learns_different_room_biases_without_changing_shared_prior(self):
         metadata, spec, obs, action = fixture()
         adapter, prior = BuildingAdapter(metadata, spec), toy_model()
@@ -106,7 +143,9 @@ class AdaptiveTest(unittest.TestCase):
         from smart_buildings.export_mpc import MODULE_PATHS, build_bundle
         from smart_buildings.export_mpc_test import real_policy_fixture
         root = Path(__file__).resolve().parents[2]
-        config = dict(adaptive=True, local_search=True, horizon=2, local_max_candidates=8)
+        config = dict(adaptive=True, adaptation_confidence_gate=True,
+                      demand_water_reset=True, consistent_state_candidates=True,
+                      local_search=True, horizon=2, local_max_candidates=8)
         model = toy_model()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'model.npz'
@@ -118,7 +157,7 @@ class AdaptiveTest(unittest.TestCase):
         metadata, spec, obs = real_policy_fixture()
         live = MPCPolicy(metadata, spec, model=model, **config)
         exported = namespace['TransferPolicy'](metadata, spec)
-        for t in range(16):
+        for t in range(48):
             current = obs.copy()
             current[:2] += 0.03 * np.sin(t / 3.0)
             expected, actual = live.get_action(current), exported.get_action(current)

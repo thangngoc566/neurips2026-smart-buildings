@@ -12,6 +12,7 @@ their provided encoding; the sensor normalizer does not describe these fields.
 """
 
 from collections.abc import Mapping, Sequence
+import math
 from typing import Any
 
 import numpy as np
@@ -153,6 +154,12 @@ class BuildingAdapter:
                       for name in self.field_names]
         self._means = np.asarray([item[0] for item in transforms], dtype=np.float64)
         self._stds = np.asarray([item[1] for item in transforms], dtype=np.float64)
+        self._zone_indices = np.asarray(self.zone_temp_indices, dtype=int)
+        self._band_indices = tuple(np.asarray([
+            self.field_indices.get(f"{zone}_{field}", -1) for zone in self.zone_ids
+        ], dtype=int) for field in (_HEATING_BAND, _COOLING_BAND))
+        # Metadata is fixed for the lifetime of a building policy.
+        self._action_transforms = {}
 
     def _action_index(self, value) -> int:
         if isinstance(value, (bool, np.bool_)) or int(value) != value:
@@ -213,14 +220,13 @@ class BuildingAdapter:
 
     def zone_temperatures(self, obs) -> np.ndarray:
         """Return zone temperature sensor readings in Kelvin, in zone_ids order."""
-        return self.native_observation(obs)[list(self.zone_temp_indices)]
+        return self.native_observation(obs)[self._zone_indices]
 
     def zone_bands(self, obs) -> tuple[np.ndarray, np.ndarray]:
         """Return sensor comfort bands; leave missing optional sensors as NaN."""
-        decoded = self.decode_observation(obs)
-        return tuple(np.asarray([decoded.get(f"{z}_{field}", np.nan)
-                                 for z in self.zone_ids], dtype=np.float64)
-                     for field in (_HEATING_BAND, _COOLING_BAND))
+        native = self.native_observation(obs)
+        return tuple(np.where(indices >= 0, native[indices], np.nan)
+                     for indices in self._band_indices)
 
     def decode_history(self, observations: Sequence) -> np.ndarray:
         """Stack chronological observations without choosing an action/target lag."""
@@ -232,6 +238,8 @@ class BuildingAdapter:
         return validate_action(action, self.action_spec)
 
     def _action_transform(self, field: str) -> tuple[float, float, float, float]:
+        if field in self._action_transforms:
+            return self._action_transforms[field]
         if field not in self._action_normalizers:
             raise KeyError(f"no exact action normalizer for {field!r}")
         values = self._action_normalizers[field]
@@ -240,11 +248,17 @@ class BuildingAdapter:
             "min_normalized_value", "max_normalized_value"))
         if not np.all(np.isfinite(result)) or result[1] <= result[0] or result[3] <= result[2]:
             raise ValueError(f"invalid action normalizer for {field!r}")
+        self._action_transforms[field] = result
         return result
 
     def native_action_value(self, field: str, value):
         """Convert a normalized scalar/array using an exact setpoint name."""
         low, high, norm_low, norm_high = self._action_transform(field)
+        if isinstance(value, (float, int, np.floating, np.integer)):
+            scalar = float(value)
+            if not math.isfinite(scalar) or not norm_low <= scalar <= norm_high:
+                raise ValueError(f"normalized {field} value is out of bounds")
+            return low + (scalar - norm_low) * (high - low) / (norm_high - norm_low)
         values = _numeric_array(value, field)
         if np.any(values < norm_low) or np.any(values > norm_high):
             raise ValueError(f"normalized {field} value is out of bounds")
@@ -253,6 +267,11 @@ class BuildingAdapter:
     def normalized_action_value(self, field: str, value):
         """Convert a native scalar/array without clipping an invalid setpoint."""
         low, high, norm_low, norm_high = self._action_transform(field)
+        if isinstance(value, (float, int, np.floating, np.integer)):
+            scalar = float(value)
+            if not math.isfinite(scalar) or not low <= scalar <= high:
+                raise ValueError(f"native {field} value is out of bounds")
+            return norm_low + (scalar - low) * (norm_high - norm_low) / (high - low)
         values = _numeric_array(value, field)
         if np.any(values < low) or np.any(values > high):
             raise ValueError(f"native {field} value is out of bounds")

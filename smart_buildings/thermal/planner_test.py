@@ -90,12 +90,138 @@ class PlannerTest(unittest.TestCase):
 
     def test_zero_correction_never_queries_model(self):
         metadata, spec, obs, baseline = planner_fixture()
-        model = FakeModel()
-        action, _ = CandidatePlanner(correction_scale=0).choose(
-            model, BuildingAdapter(metadata, spec), obs, obs, baseline, baseline, metadata)
-        self.assertEqual(model.actions, [])
+        for consistent in (False, True):
+            with self.subTest(consistent_state_candidates=consistent):
+                model = FakeModel()
+                action, _ = CandidatePlanner(
+                    correction_scale=0, consistent_state_candidates=consistent).choose(
+                        model, BuildingAdapter(metadata, spec), obs, obs, baseline, baseline, metadata)
+                self.assertEqual(model.actions, [])
+                for key in baseline:
+                    np.testing.assert_array_equal(action[key], baseline[key])
+
+    def test_consistent_candidates_use_estimated_current_state_and_pending_action(self):
+        class PendingHeatingModel(FakeModel):
+            def predict_next(self, adapter, obs, previous_obs, action, metadata=None):
+                state, components = super().predict_next(adapter, obs, previous_obs, action, metadata)
+                if len(self.actions) == 1:
+                    state[list(adapter.zone_temp_indices)] += 0.4  # One pending transition: +2 K.
+                return state, components
+
+        metadata, spec, obs, baseline = planner_fixture()
+        adapter = BuildingAdapter(metadata, spec)
+        pending = copy.deepcopy(baseline)
+        pending["continuous_action"][:] = -0.9
+        for consistent in (False, True):
+            with self.subTest(consistent_state_candidates=consistent):
+                planner = CandidatePlanner(horizon=1, local_search=True, comfort_guard=False,
+                                           consistent_state_candidates=consistent)
+                model = PendingHeatingModel()
+                with patch.object(planner, "candidates", wraps=planner.candidates) as generate:
+                    planner.choose(model, adapter, obs, obs, pending, baseline, metadata)
+                expected = np.array(obs, copy=True)
+                if consistent:
+                    expected[list(adapter.zone_temp_indices)] += 0.4
+                np.testing.assert_allclose(generate.call_args_list[0].args[1], expected)
+                if consistent:
+                    for call in generate.call_args_list:
+                        np.testing.assert_allclose(call.args[1], expected)
+                np.testing.assert_array_equal(model.actions[0]["continuous_action"],
+                                              pending["continuous_action"])
+
+    def test_demand_water_reset_preserves_ordinary_local_candidate_settings(self):
+        metadata, spec, obs, baseline = planner_fixture()
+        adapter = BuildingAdapter(metadata, spec)
+        water = adapter.water_action_indices
+        baseline["discrete_action"][:] = 1
+        baseline["continuous_action"][water["temperature"]] = adapter.normalized_action_value(
+            "supply_water_temperature_setpoint", 320.)
+        baseline["continuous_action"][water["pressure"]] = adapter.normalized_action_value(
+            "differential_pressure_setpoint", 2.)
+        for indices in adapter.zone_action_indices.values():
+            baseline["continuous_action"][indices["reheat_valve_percentage_command"]] = (
+                adapter.normalized_action_value("reheat_valve_percentage_command", 0.05))
+        expected = copy.deepcopy(baseline)
+        for demand in (False, True):
+            with self.subTest(demand_water_reset=demand):
+                planner = CandidatePlanner(demand_water_reset=demand)
+                options = dict(planner.local_candidates(adapter, obs, obs, baseline, metadata, "ahu_7"))
+                for mode in ("eco", "comfort"):
+                    self.assertAlmostEqual(float(adapter.native_action_value(
+                        "supply_water_temperature_setpoint",
+                        options[mode]["continuous_action"][water["temperature"]])),
+                        320. if demand else 340., delta=1e-4)
+                    self.assertAlmostEqual(float(adapter.native_action_value(
+                        "differential_pressure_setpoint",
+                        options[mode]["continuous_action"][water["pressure"]])),
+                        2. if demand else 5., delta=1e-4)
+                    self.assertEqual(options[mode]["discrete_action"][water["run"]], 1)
+                self.assertEqual(options["rest"]["discrete_action"][water["run"]], 0)
+                self.assertAlmostEqual(float(options["rest"]["continuous_action"][water["temperature"]]),
+                                       float(baseline["continuous_action"][water["temperature"]]), delta=1e-7)
         for key in baseline:
-            np.testing.assert_array_equal(action[key], baseline[key])
+            np.testing.assert_array_equal(baseline[key], expected[key])
+
+    def test_local_rest_keeps_shared_pump_for_another_heating_ahu(self):
+        metadata, spec, obs, baseline = planner_fixture()
+        metadata.update(n_continuous_action=12, n_discrete_action=3,
+                        ahu_zone_assignments={"ahu_7": ["room_1"], "ahu_8": ["room_2"]},
+                        temp_indices=[2, 9], pressure_indices=[0, 10, 4],
+                        recirculation_indices=[1, 11])
+        spec["continuous_action"].shape = (12,)
+        spec["discrete_action"].shape = (3,)
+        for suffix in ("supply_air_temperature_setpoint", "supply_air_static_pressure_setpoint",
+                       "recirculation_percentage_command"):
+            metadata["action_normalization_metadata"][f"ahu_8_{suffix}"] = dict(
+                metadata["action_normalization_metadata"][f"ahu_7_{suffix}"])
+        adapter = BuildingAdapter(metadata, spec)
+        baseline["continuous_action"] = np.zeros(12, dtype=np.float32)
+        baseline["discrete_action"] = np.ones(3, dtype=np.int32)
+        water = adapter.water_action_indices
+        baseline["continuous_action"][water["temperature"]] = adapter.normalized_action_value(
+            "supply_water_temperature_setpoint", 320.)
+        baseline["continuous_action"][water["pressure"]] = adapter.normalized_action_value(
+            "differential_pressure_setpoint", 2.)
+        options = dict(CandidatePlanner(demand_water_reset=True).local_candidates(
+            adapter, obs, obs, baseline, metadata, "ahu_7"))
+        rest = options["rest"]
+        self.assertEqual(rest["discrete_action"][adapter.ahu_action_indices["ahu_7"]["run"]], 0)
+        self.assertEqual(rest["discrete_action"][adapter.ahu_action_indices["ahu_8"]["run"]], 1)
+        self.assertEqual(rest["discrete_action"][water["run"]], 1)
+        self.assertEqual(rest["continuous_action"][water["temperature"]],
+                         baseline["continuous_action"][water["temperature"]])
+        self.assertEqual(rest["continuous_action"][water["pressure"]],
+                         baseline["continuous_action"][water["pressure"]])
+
+    def test_demand_water_reset_retains_strong_preheat_and_assist_recovery(self):
+        metadata, spec, obs, baseline = planner_fixture(hour=7.5)
+        adapter = BuildingAdapter(metadata, spec)
+        obs[list(adapter.zone_temp_indices)] = -2.0  # 285 K, requiring recovery.
+        baseline["continuous_action"][:] = -1.
+        baseline["discrete_action"][:] = 0
+        water = adapter.water_action_indices
+        options = dict(CandidatePlanner(demand_water_reset=True).local_candidates(
+            adapter, obs, obs, baseline, metadata, "ahu_7"))
+        for mode in ("precondition", "assist"):
+            self.assertEqual(options[mode]["discrete_action"][water["run"]], 1)
+            self.assertGreaterEqual(float(adapter.native_action_value(
+                "supply_water_temperature_setpoint",
+                options[mode]["continuous_action"][water["temperature"]])), 340. - 1e-4)
+            self.assertGreaterEqual(float(adapter.native_action_value(
+                "differential_pressure_setpoint",
+                options[mode]["continuous_action"][water["pressure"]])), 5. - 1e-4)
+
+    def test_pid_advances_once_per_action_with_both_v4_flags(self):
+        metadata, spec, obs, _ = planner_fixture()
+        with patch("smart_buildings.baselines.mpc_policy.FrozenPID", FakePID):
+            policy = MPCPolicy(metadata, spec, model=FakeModel(), horizon=1,
+                               local_search=True, comfort_guard=False,
+                               demand_water_reset=True, consistent_state_candidates=True)
+        for _ in range(3):
+            policy.get_action(obs)
+        self.assertEqual(policy.baseline.calls, 3)
+        self.assertEqual(policy.diagnostics["steps"], 3)
+        self.assertEqual(policy.diagnostics["fallbacks"], 0)
 
     def test_precondition_can_turn_an_idle_handler_on(self):
         metadata, spec, obs, baseline = planner_fixture(hour=7.5)

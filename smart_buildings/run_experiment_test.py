@@ -218,6 +218,79 @@ class LocalExperimentTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Python source changed"):
                     experiment.verify_run_inputs(run, root)
 
+    def test_runtime_fingerprint_excludes_tests_and_unrelated_inference_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = ["smart_buildings/smart_control/physics.py",
+                     "smart_buildings/smart_control/physics_test.py",
+                     "smart_buildings/run_experiment_test.py",
+                     "smart_buildings/thermal/planner.py",
+                     "smart_buildings/baselines/experimental.py",
+                     "smart_buildings/thermal/features.py"]
+            for name in files:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("original", encoding="utf-8")
+            before = experiment.source_fingerprint(root)
+            for name in files[1:5]:
+                (root / name).write_text("unrelated edit", encoding="utf-8")
+            self.assertEqual(experiment.source_fingerprint(root), before)
+            (root / files[0]).write_text("changed physics", encoding="utf-8")
+            self.assertNotEqual(experiment.source_fingerprint(root), before)
+
+    def test_dependency_lock_is_part_of_environment_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lock = root / "uv.lock"
+            lock.write_text("original environment", encoding="utf-8")
+            before = experiment.environment_identity(root)
+            self.assertEqual(before["packages"]["numpy"], np.__version__)
+            lock.write_text("changed environment", encoding="utf-8")
+            self.assertNotEqual(experiment.environment_identity(root), before)
+
+    def test_historical_source_drift_does_not_bypass_scenario_integrity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.gin"
+            config.write_text("original", encoding="utf-8")
+            hashes = {"config.gin": hashlib.sha256(config.read_bytes()).hexdigest()}
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"input_hashes": hashes}), encoding="utf-8")
+            run = {"source_fingerprint": "historical-source",
+                   "manifest_path": "manifest.json",
+                   "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                   "scenario_hashes": {"building/hot": hashes}, "artifacts": []}
+            with patch.object(experiment, "source_fingerprint", return_value="current-source"):
+                experiment.verify_run_inputs(run, root, strict_source=False)
+                with self.assertRaisesRegex(ValueError, "Python source changed"):
+                    experiment.verify_run_inputs(run, root)
+                config.write_text("changed scenario", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Prepared input changed"):
+                    experiment.verify_run_inputs(run, root, strict_source=False)
+
+    def test_new_run_rejects_environment_drift_during_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.gin"
+            config.write_text("original", encoding="utf-8")
+            hashes = {"config.gin": hashlib.sha256(config.read_bytes()).hexdigest()}
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"input_hashes": hashes}), encoding="utf-8")
+            lock = root / "uv.lock"
+            lock.write_text("original environment", encoding="utf-8")
+            run = {"source_fingerprint_version": 2,
+                   "runtime_source_hashes": experiment.runtime_source_hashes(root),
+                   "source_fingerprint": experiment.source_fingerprint(root),
+                   "environment_identity": experiment.environment_identity(root),
+                   "manifest_path": "manifest.json",
+                   "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                   "scenario_hashes": {"building/hot": hashes}, "artifacts": []}
+            experiment.verify_run_inputs(run, root)
+            lock.write_text("different environment", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Runtime environment changed"):
+                experiment.verify_run_inputs(run, root)
+            experiment.verify_run_inputs(run, root, strict_source=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,6 +80,29 @@ def _context(adapter):
     cached["water"] = transforms([
         (adapter.water_action_indices.get("temperature"), "supply_water_temperature_setpoint", 320.0),
         (adapter.water_action_indices.get("pressure"), "differential_pressure_setpoint", 1.0)])
+    cached["time_observations"] = np.asarray([
+        index for field, index in adapter.field_indices.items()
+        if field.startswith(("hod_", "dow_")) or
+        field in ("comfort_mode_now", "comfort_mode_soon", "num_occupants") or
+        field.endswith(("outside_air_temperature_sensor", "zone_air_heating_temperature_setpoint_sensor",
+                        "zone_air_cooling_temperature_setpoint_sensor"))
+    ], dtype=int)
+    updates = {}
+    for suffix, role in (("supply_air_temperature_sensor", "supply"),
+                         ("supply_air_static_pressure_sensor", "pressure"), ("fan_run_status", "ahu_run")):
+        updates[role] = [(adapter.field_indices[f"ahs_{ahu}_{suffix}"], index)
+                         for index, ahu in enumerate(adapter.ahu_ids)
+                         if f"ahs_{ahu}_{suffix}" in adapter.field_indices]
+    for suffix, role in (("supply_air_damper_percentage_command", "damper"),
+                         ("reheat_valve_percentage_command", "reheat")):
+        updates[role] = [(adapter.field_indices[f"{zone}_{suffix}"], index)
+                         for index, zone in enumerate(adapter.zone_ids)
+                         if f"{zone}_{suffix}" in adapter.field_indices]
+    cached["actuator_observations"] = {
+        role: (np.asarray([a for a, _ in entries], dtype=int),
+               np.asarray([b for _, b in entries], dtype=int))
+        for role, entries in updates.items()
+    }
     adapter._thermal_model_context = cached
     return cached
 
@@ -95,9 +118,8 @@ def with_time_context(adapter, state_obs, time_obs):
     reference = np.asarray(time_obs)
     if result.shape != reference.shape or result.shape != (len(adapter.field_names),):
         raise ValueError("Time context must match the building observation layout")
-    for field, index in adapter.field_indices.items():
-        if field.startswith(("hod_", "dow_")) or field in ("comfort_mode_now", "comfort_mode_soon", "num_occupants") or field.endswith(("outside_air_temperature_sensor", "zone_air_heating_temperature_setpoint_sensor", "zone_air_cooling_temperature_setpoint_sensor")):
-            result[index] = reference[index]
+    indices = _context(adapter)["time_observations"]
+    result[indices] = reference[indices]
     return result
 
 
@@ -143,6 +165,7 @@ def forcing(adapter, obs, action):
     # metadata. Preserve the supplied signal instead of guessing an inverse.
     occupancy_signal = decoded.get("num_occupants", 0.0) / n_zones
     return {
+        "native": native_obs,
         "decoded": decoded, "temperature": temperatures, "outside": outside,
         "ahu_run": ahu_run, "pressure": pressure, "recirculation": recirculation,
         "supply": supply, "mixed": mixed, "return_temp": zone_return,
@@ -153,9 +176,10 @@ def forcing(adapter, obs, action):
     }
 
 
-def zone_features(adapter, obs, previous_obs, action):
+def zone_features(adapter, obs, previous_obs, action, *, values=None):
     """One feature row per zone; layout is independent of zone/AHU counts."""
-    values = forcing(adapter, obs, action)
+    if values is None:
+        values = forcing(adapter, obs, action)
     temperatures = values["temperature"]
     previous = temperatures if previous_obs is None else adapter.zone_temperatures(previous_obs)
     decoded = values["decoded"]
@@ -250,6 +274,9 @@ class ThermalModel:
 
     def predict_delta(self, adapter, obs, previous_obs, action):
         features = zone_features(adapter, obs, previous_obs, action)
+        return self._delta_from_features(features)
+
+    def _delta_from_features(self, features):
         delta = self.thermal_coef[0] + ((features - self.thermal_mean) / self.thermal_scale) @ self.thermal_coef[1:]
         return np.clip(delta, -self.max_delta, self.max_delta)
 
@@ -259,26 +286,15 @@ class ThermalModel:
         return np.maximum(result, 0.0)
 
     def predict_next(self, adapter, obs, previous_obs, action, metadata=None):
-        native = adapter.native_observation(obs)
-        temperatures = adapter.zone_temperatures(obs)
-        native[list(adapter.zone_temp_indices)] = np.clip(
-            temperatures + self.predict_delta(adapter, obs, previous_obs, action), 230.0, 360.0)
         values = forcing(adapter, obs, action)
+        features = zone_features(adapter, obs, previous_obs, action, values=values)
+        native = values["native"]
+        native[adapter._zone_indices] = np.clip(
+            values["temperature"] + self._delta_from_features(features), 230.0, 360.0)
         # Update actuator observations from candidate commands, rather than
         # holding the real trajectory's stale AHU/valve readings during planning.
-        replacements = {}
-        for index, ahu in enumerate(adapter.ahu_ids):
-            replacements.update({
-                f"ahs_{ahu}_supply_air_temperature_sensor": values["supply"][index],
-                f"ahs_{ahu}_supply_air_static_pressure_sensor": values["pressure"][index],
-                f"ahs_{ahu}_fan_run_status": values["ahu_run"][index],
-            })
-        for index, zone in enumerate(adapter.zone_ids):
-            replacements[f"{zone}_supply_air_damper_percentage_command"] = values["damper"][index]
-            replacements[f"{zone}_reheat_valve_percentage_command"] = values["reheat"][index]
-        for name, value in replacements.items():
-            if name in adapter.field_indices:
-                native[adapter.field_indices[name]] = value
+        for role, (indices, positions) in _context(adapter)["actuator_observations"].items():
+            native[indices] = values[role][positions]
         self._advance_clock(adapter, native, metadata)
         encoded = np.asarray(obs, dtype=float).copy()
         varying = adapter._stds > 0
@@ -326,12 +342,8 @@ class ThermalModel:
                 native[indices[key]] = float(value)
         band = metadata.get("comfort_temp_window" if active else "eco_temp_window")
         if band is not None:
-            for zone in adapter.zone_ids:
-                for suffix, value in zip(("zone_air_heating_temperature_setpoint_sensor",
-                                          "zone_air_cooling_temperature_setpoint_sensor"), band):
-                    field = f"{zone}_{suffix}"
-                    if field in indices:
-                        native[indices[field]] = float(value)
+            for band_indices, value in zip(adapter._band_indices, band):
+                native[band_indices[band_indices >= 0]] = float(value)
 
     def save(self, path):
         path = Path(path)
@@ -366,7 +378,8 @@ class AdaptiveThermalModel(ThermalModel):
     residual_columns = (1, 2, 4, 5)  # trend, outside, air and water forcing
 
     def __init__(self, prior, forgetting=0.995, prior_variance=4.0,
-                 correction_limit=0.75, min_samples=8):
+                 correction_limit=0.75, min_samples=8, confidence_gate=False,
+                 error_decay=0.98, error_ratio=1.0, gate_min_samples=32):
         super().__init__(prior.thermal_mean, prior.thermal_scale, prior.thermal_coef,
                          prior.component_mean, prior.component_scale, prior.component_coef,
                          metadata=prior.metadata, max_delta=prior.max_delta)
@@ -380,12 +393,22 @@ class AdaptiveThermalModel(ThermalModel):
         self.prior_variance = float(prior_variance)
         self.correction_limit = float(correction_limit)
         self.min_samples = int(min_samples)
+        if not np.isfinite([error_decay, error_ratio, gate_min_samples]).all():
+            raise ValueError("Adaptive confidence settings must be finite")
+        if not 0 < error_decay < 1 or not 0 < error_ratio <= 2:
+            raise ValueError("Invalid adaptive confidence decay or error ratio")
+        if isinstance(gate_min_samples, bool) or int(gate_min_samples) != gate_min_samples or gate_min_samples < 1:
+            raise ValueError("Adaptive gate_min_samples must be a positive integer")
+        self.confidence_gate = bool(confidence_gate)
+        self.error_decay, self.error_ratio = float(error_decay), float(error_ratio)
+        self.gate_min_samples = int(gate_min_samples)
         self.reset()
 
     def reset(self):
         self.theta = self.covariance = self.counts = None
         self.updates = 0
         self.last_mae_before = self.last_mae_after = None
+        self.prior_error_ewma = self.adapted_error_ewma = None
 
     def _features(self, features):
         return np.column_stack((np.ones(len(features)),
@@ -396,7 +419,7 @@ class AdaptiveThermalModel(ThermalModel):
                        ((features - self.thermal_mean) / self.thermal_scale) @ self.thermal_coef[1:],
                        -self.max_delta, self.max_delta)
 
-    def _correction(self, features):
+    def _raw_correction(self, features):
         if self.theta is None:
             return np.zeros(len(features))
         if len(features) != len(self.theta):
@@ -405,8 +428,21 @@ class AdaptiveThermalModel(ThermalModel):
         weight = np.minimum(self.counts / self.min_samples, 1.0)
         return weight * np.clip(raw, -self.correction_limit, self.correction_limit)
 
-    def predict_delta(self, adapter, obs, previous_obs, action):
-        features = zone_features(adapter, obs, previous_obs, action)
+    def trusted_zones(self):
+        if self.theta is None:
+            return np.zeros(0, dtype=bool)
+        if not self.confidence_gate:
+            return np.ones(len(self.theta), dtype=bool)
+        return ((self.counts >= self.gate_min_samples) &
+                (self.adapted_error_ewma <= self.error_ratio * self.prior_error_ewma + 1e-8))
+
+    def _correction(self, features):
+        result = self._raw_correction(features)
+        if self.confidence_gate and self.theta is not None:
+            result = result * self.trusted_zones()
+        return result
+
+    def _delta_from_features(self, features):
         return np.clip(self._prior_delta(features) + self._correction(features),
                        -self.max_delta, self.max_delta)
 
@@ -428,12 +464,23 @@ class AdaptiveThermalModel(ThermalModel):
             self.theta = np.zeros((n, p))
             self.covariance = np.repeat((np.eye(p) * self.prior_variance)[None], n, axis=0)
             self.counts = np.zeros(n, dtype=int)
+            self.prior_error_ewma = np.zeros(n)
+            self.adapted_error_ewma = np.zeros(n)
         if len(features) != len(self.theta):
             raise ValueError("Reset adaptive state before changing buildings")
         prior = self._prior_delta(features)
         correction = self._correction(features)
         self.last_mae_before = float(np.mean(np.abs(target[valid] - prior[valid])))
         self.last_mae_after = float(np.mean(np.abs(target[valid] - prior[valid] - correction[valid])))
+        if self.confidence_gate:
+            # Score the ungated correction before this sample's update. Labels
+            # are already revealed; imagined planning never changes the gate.
+            raw_correction = self._raw_correction(features)
+            before = np.abs(target[valid] - prior[valid])
+            after = np.abs(target[valid] - prior[valid] - raw_correction[valid])
+            decay = self.error_decay
+            self.prior_error_ewma[valid] = decay * self.prior_error_ewma[valid] + (1 - decay) * before
+            self.adapted_error_ewma[valid] = decay * self.adapted_error_ewma[valid] + (1 - decay) * after
         x = self._features(features)[valid]
         covariance = self.covariance[valid]
         px = np.einsum('nij,nj->ni', covariance, x)

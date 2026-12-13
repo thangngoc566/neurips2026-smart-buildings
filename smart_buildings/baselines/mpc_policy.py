@@ -17,7 +17,9 @@ class MPCPolicy:
 
     def __init__(self, building_meta_data, action_spec, model_path=None, model=None,
                  adaptive=False, adaptation_forgetting=0.995, adaptation_prior_variance=4.0,
-                 adaptation_correction_limit=0.75, adaptation_min_samples=8, **planner_config):
+                 adaptation_correction_limit=0.75, adaptation_min_samples=8,
+                 adaptation_confidence_gate=False, adaptation_error_decay=0.98,
+                 adaptation_error_ratio=1.0, adaptation_gate_min_samples=32, **planner_config):
         self.metadata = building_meta_data
         self.adapter = BuildingAdapter(building_meta_data, action_spec)
         self.baseline = FrozenPID(building_meta_data, action_spec)
@@ -28,7 +30,11 @@ class MPCPolicy:
         self.model = (AdaptiveThermalModel(model, forgetting=adaptation_forgetting,
                                           prior_variance=adaptation_prior_variance,
                                           correction_limit=adaptation_correction_limit,
-                                          min_samples=adaptation_min_samples)
+                                          min_samples=adaptation_min_samples,
+                                          confidence_gate=adaptation_confidence_gate,
+                                          error_decay=adaptation_error_decay,
+                                          error_ratio=adaptation_error_ratio,
+                                          gate_min_samples=adaptation_gate_min_samples)
                       if adaptive else model)
         self.planner = CandidatePlanner(**planner_config)
         self.reset()
@@ -77,6 +83,8 @@ class MPCPolicy:
             self.diagnostics["adaptation_updates"] = self.model.updates
             self.diagnostics["last_prior_mae_kelvin"] = self.model.last_mae_before
             self.diagnostics["last_adapted_mae_kelvin"] = self.model.last_mae_after
+            if self.model.confidence_gate:
+                self.diagnostics["trusted_adaptive_zones"] = int(self.model.trusted_zones().sum())
         self.older_obs, self.older_action = self.previous_obs, self.previous_action
         self.previous_obs = np.array(obs, copy=True)
         self.previous_action = copy_action(action)

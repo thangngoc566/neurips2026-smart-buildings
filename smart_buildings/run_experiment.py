@@ -15,11 +15,16 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 import hashlib
+import importlib.metadata
 import json
 import math
 import os
 from pathlib import Path
+import platform
+import re
+import sys
 import time
+import tomllib
 
 import numpy as np
 
@@ -27,6 +32,7 @@ from smart_buildings.policy_artifact import (
     file_hash, instantiate_policy, project_path, read_policy_artifact,
 )
 from smart_buildings.thermal.features import validate_action
+from smart_buildings.telemetry import EpisodeTelemetry
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -60,22 +66,25 @@ def run_episode(env, policy, steps, progress_callback=None):
     obs, _ = env.reset()
     rewards, policy_times, simulator_times = [], [], []
     spec = env.action_spec()
-    for index in range(steps):
-        t0 = time.perf_counter()
-        action = validate_action(policy.get_action(obs), spec)
-        policy_times.append(time.perf_counter() - t0)
-        t0 = time.perf_counter()
-        obs, reward, terminated, truncated, _ = env.step(action)
-        simulator_times.append(time.perf_counter() - t0)
-        if not math.isfinite(float(reward)):
-            raise ValueError(f"Non-finite reward at step {index + 1}")
-        rewards.append(float(reward))
-        if progress_callback and (len(rewards) % 288 == 0 or len(rewards) == steps):
-            progress_callback(len(rewards), time.perf_counter() - started)
-        if terminated or truncated:
-            if len(rewards) != steps:
-                raise RuntimeError(f"Episode ended after {len(rewards)} of {steps} required steps")
-            break
+    with EpisodeTelemetry(env) as telemetry:
+        for index in range(steps):
+            t0 = time.perf_counter()
+            action = validate_action(policy.get_action(obs), spec)
+            policy_times.append(time.perf_counter() - t0)
+            telemetry.before_step(action, getattr(policy, "diagnostics", None))
+            t0 = time.perf_counter()
+            obs, reward, terminated, truncated, _ = env.step(action)
+            simulator_times.append(time.perf_counter() - t0)
+            if not math.isfinite(float(reward)):
+                raise ValueError(f"Non-finite reward at step {index + 1}")
+            telemetry.after_step(reward)
+            rewards.append(float(reward))
+            if progress_callback and (len(rewards) % 288 == 0 or len(rewards) == steps):
+                progress_callback(len(rewards), time.perf_counter() - started)
+            if terminated or truncated:
+                if len(rewards) != steps:
+                    raise RuntimeError(f"Episode ended after {len(rewards)} of {steps} required steps")
+                break
     if len(rewards) != steps:
         raise RuntimeError(f"Episode returned {len(rewards)} of {steps} required steps")
     total_reward = math.fsum(rewards)
@@ -87,6 +96,7 @@ def run_episode(env, policy, steps, progress_callback=None):
         "episode_wall_seconds": time.perf_counter() - started,
         "policy_latency_ms": latency_summary(policy_times),
         "simulator_latency_ms": latency_summary(simulator_times),
+        "telemetry": telemetry.summary(),
     }
 
 
@@ -223,15 +233,77 @@ def aggregate_results(rows, scenarios, names, steps, baseline):
     return sorted(ranking, key=lambda item: item["score"])
 
 
-def source_fingerprint():
-    return digest({path.relative_to(PROJECT_ROOT).as_posix(): file_hash(path)
-                   for path in sorted((PROJECT_ROOT / "smart_buildings").rglob("*.py"))})
+def runtime_source_hashes(project_root=PROJECT_ROOT):
+    """Pin simulation/evaluation code, not unrelated policies or test files.
+
+    Frozen inference sources and weights are pinned separately by artifacts.
+    features.py supplies action validation; collect_rollouts supplies RewardCapture.
+    """
+    root = Path(project_root)
+    paths = {root / "smart_buildings" / name for name in (
+        "__init__.py", "evaluate.py", "run_experiment.py", "policy_artifact.py",
+        "telemetry.py", "collect_rollouts.py", "thermal/features.py",
+    )}
+    paths.update(path for path in (root / "smart_buildings/smart_control").rglob("*.py")
+                 if not (path.name.startswith("test_") or path.name.endswith("_test.py")
+                         or path.name == "test_utils.py"))
+    return {path.relative_to(root).as_posix(): file_hash(path)
+            for path in sorted(paths) if path.is_file()}
 
 
-def verify_run_inputs(run, project_root=PROJECT_ROOT):
-    """Reject mixed-version results if files changed while workers were running."""
-    if source_fingerprint() != run["source_fingerprint"]:
-        raise ValueError("Python source changed during evaluation; choose a new output directory")
+def source_fingerprint(project_root=PROJECT_ROOT, *, version=2):
+    root = Path(project_root)
+    if version == 1:
+        # Preserve strict source checking for legacy unfinished runs.
+        return digest({path.relative_to(root).as_posix(): file_hash(path)
+                       for path in sorted((root / "smart_buildings").rglob("*.py"))})
+    if version != 2:
+        raise ValueError(f"Unsupported source fingerprint version: {version}")
+    return digest(runtime_source_hashes(root))
+
+
+def environment_identity(project_root=PROJECT_ROOT):
+    """Record actual installed versions, interpreter, and dependency lock identity."""
+    root = Path(project_root)
+    packages = {"numpy", "numba", "pandas", "scipy", "gymnasium", "gin-config", "protobuf"}
+    project = root / "pyproject.toml"
+    if project.is_file():
+        settings = tomllib.loads(project.read_text(encoding="utf-8"))
+        packages.update(re.split(r"[<>=!~ ;\[]", dependency, maxsplit=1)[0]
+                        for dependency in settings.get("project", {}).get("dependencies", []))
+    versions = {}
+    for name in sorted(packages):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    return {
+        "python": sys.version,
+        "implementation": platform.python_implementation(),
+        "platform": platform.system(), "machine": platform.machine(),
+        "packages": versions,
+        "project_files": {name: file_hash(root / name) if (root / name).is_file() else None
+                          for name in ("pyproject.toml", "uv.lock")},
+    }
+
+
+def verify_run_inputs(run, project_root=PROJECT_ROOT, *, strict_source=True):
+    """Check immutable inputs; by default also reject runtime/source drift.
+
+    strict_source=False is for reading completed historical evaluations only.
+    The caller must establish completeness. Resume and final aggregation retain
+    the strict default, including environment checks for version-2 runs.
+    """
+    version = run.get("source_fingerprint_version", 1)
+    if version not in (1, 2):
+        raise ValueError(f"Unsupported source fingerprint version: {version}")
+    if version == 2 and digest(run.get("runtime_source_hashes")) != run["source_fingerprint"]:
+        raise ValueError("Recorded runtime source hashes do not match the run fingerprint")
+    if strict_source:
+        if source_fingerprint(project_root, version=version) != run["source_fingerprint"]:
+            raise ValueError("Python source changed during evaluation; choose a new output directory")
+        if version >= 2 and environment_identity(project_root) != run.get("environment_identity"):
+            raise ValueError("Runtime environment changed during evaluation; choose a new output directory")
     manifest_path = project_path(run["manifest_path"], project_root)
     if file_hash(manifest_path) != run["manifest_sha256"]:
         raise ValueError("Scenario manifest changed during evaluation")
@@ -289,13 +361,16 @@ def main(argv=None):
                 path.relative_to(PROJECT_ROOT).as_posix(): file_hash(path) for path in files
             }
         run = {
-            "schema_version": 1, "split": args.split, "steps": args.steps,
+            "schema_version": 2, "split": args.split, "steps": args.steps,
             "smoke_test": args.steps != FULL_STEPS,
             "local_only": True, "baseline": baseline,
             "manifest_path": manifest_path.relative_to(PROJECT_ROOT).as_posix(),
             "manifest_sha256": file_hash(manifest_path), "scenarios": scenarios,
             "artifacts": artifacts, "scenario_hashes": scenario_hashes,
+            "source_fingerprint_version": 2,
+            "runtime_source_hashes": runtime_source_hashes(),
             "source_fingerprint": source_fingerprint(),
+            "environment_identity": environment_identity(),
         }
         output = project_path(args.output)
         run_path = output / "run.json"

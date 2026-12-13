@@ -121,6 +121,23 @@ class BuildingAdapterTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             adapter.native_action_value("supply_air_temperature_setpoint", 0.0)
 
+    def test_scalar_action_conversions_match_arrays_and_reject_invalid_values(self):
+        metadata, spec, _, _ = fixture()
+        adapter = BuildingAdapter(metadata, spec)
+        field = "ahu_7_supply_air_temperature_setpoint"
+        for value in (-1.0, -0.3, np.float32(0.7), 1.0):
+            scalar = adapter.native_action_value(field, value)
+            vector = adapter.native_action_value(field, np.array([value]))
+            self.assertEqual(scalar, vector[0])
+            self.assertEqual(adapter.normalized_action_value(field, scalar),
+                             adapter.normalized_action_value(field, vector)[0])
+        for value in (np.nan, np.inf, -1.01, 1.01):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                adapter.native_action_value(field, value)
+        for value in (np.nan, np.inf, 284.0, 306.0):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                adapter.normalized_action_value(field, value)
+
     def test_custom_device_requires_explicit_measurement_mapping(self):
         metadata, spec, obs, _ = fixture()
         metadata["observation_field_names"][0] = "custom_device_supply_air_temperature_sensor"

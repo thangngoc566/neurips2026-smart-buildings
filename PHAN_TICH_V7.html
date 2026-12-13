@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Buildings · Kết quả validation V7</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f6;color:#162d39;font:15px/1.55 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;padding:22px 26px 54px;margin:auto}header,.line,.tools,.legend{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header{border-bottom:1px solid #ccd8d9;padding-bottom:16px;color:#405c68;font-size:13px}strong{color:#073e47}
+.tag{font-weight:700;letter-spacing:.11em;font-size:12px;color:#007461}.badge{border-radius:14px;padding:4px 10px;color:#006756;background:#ddf4ec;font-weight:600}
+h1{font-size:clamp(26px,4vw,42px);letter-spacing:-1.25px;margin:24px 0 9px;line-height:1.2}h2{font-size:20px;margin:0}h3{font-size:16px;margin:0 0 6px}
+p{margin:5px 0 10px}.intro{max-width:890px;color:#415c67;font-size:16px}
+section{margin-top:18px;background:white;border:1px solid #d8e1e2;border-radius:14px;padding:20px 22px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:20px 0 0}.card{border-top:3px solid #017567;padding:15px 17px;background:#fff;border-radius:5px 5px 12px 12px}
+.card b{display:block;font-size:27px;color:#124d56}.card small,.note,footer{font-size:13px;color:#4b6570}
+.card:nth-child(2){border-color:#4769ad}.card:last-child{border-color:#da8b2a}
+select,button{border:1px solid #bccccc;border-radius:7px;font:inherit;background:white;color:#143f49;padding:6px 10px}button{cursor:pointer;font-weight:600}button:hover{background:#deefeb}
+.tools{justify-content:flex-start;margin-top:12px;padding:12px 0 0}.tools label{color:#45616c;font-size:14px}.tools select{font-weight:600;margin-left:5px}
+.table{overflow:auto;margin-top:12px}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;font-size:14px}
+td,th{padding:9px 11px;border-bottom:1px solid #e5ecec}th{font-size:12px;color:#496672;background:#eef3f4}th:first-child,td:first-child{text-align:left}
+tr:last-child td{border:0}td:first-child{font-weight:600}td.best{color:#006553;font-weight:700;background:#e6f6f1}td.up{color:#006a5a}td.down{color:#a0441d}
+.legend{justify-content:flex-start;font-size:13px;margin:14px 0;color:#3f5b65}.legend i{display:inline-block;width:11px;height:11px;margin-right:5px;border-radius:2px}
+.comfort{background:#db8b32}.cost{background:#3b6ba9}.carbon{background:#08766e}
+.chartrow{display:grid;grid-template-columns:105px 1fr 86px;align-items:center;gap:11px;margin:9px 0;font-size:14px}
+.bar{height:24px;background:#edf2f3;border-radius:3px;display:flex;position:relative;overflow:hidden}.bar i{display:block}.bar:after{position:absolute;top:0;bottom:0;left:var(--target);border-left:2px dashed #273840;content:""}
+.value{text-align:right;font-weight:600}.foot{border-top:1px solid #d8e0e2;margin-top:16px;padding-top:12px}
+.twocol{display:grid;gap:20px;grid-template-columns:1fr 1fr}.twocol p{color:#385563}footer{margin-top:17px}
+@media(max-width:760px){main{padding:14px}.cards,.twocol{grid-template-columns:1fr}.cards{gap:8px}.card{padding:10px 15px}section{padding:15px}.chartrow{grid-template-columns:82px 1fr 72px;font-size:12px;gap:6px}.tools{gap:9px}.card b{font-size:23px}}
+@media print{body{background:#fff}section,.card{break-inside:avoid}*{print-color-adjust:exact}button{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header><span class="tag">SMART BUILDINGS  ·  V7</span><span>13/12/2026 &nbsp; <span class="badge">Đã xác minh 45 lượt mới và 15 lượt V6</span></span></header>
+<h1>Thermal và Online gần như hòa nhau</h1>
+<p class="intro">Thermal có điểm trung bình thấp nhất. Online cải thiện so với TeamV2 ở cả 15 kịch bản. Khoảng cách giữa hai bản chỉ 0,00000032 và thứ hạng có thể đảo khi bỏ một tòa nhà.</p>
+<div class="cards">
+<div class="card">Điểm thấp nhất của V7<b>0,00986148</b><small>Thermal giảm 36,20% so với V6.</small></div>
+<div class="card">Lợi thế so với TeamV2 v4.2<b>0,135%</b><small>TeamV2 đã đạt 0,00987476 trên cùng 15 ca.</small></div>
+<div class="card">Phạt tại Denver và Fairbanks<b>65,18%</b><small>6 trên 15 ca đóng góp gần 2/3 điểm Thermal.</small></div>
+</div>
+<section>
+<h2>So sánh các bộ điều khiển</h2>
+<p class="note">Điểm càng thấp càng tốt. Ba thành phần đã nhân trọng số. Độ trễ chỉ tính thời gian bộ điều khiển chọn hành động.</p>
+<div class="tools"><label>Tòa nhà <select id="building"><option value="">Tất cả 3 tòa</option><option>0611</option><option>0651</option><option>0690</option></select></label>
+<label>So với <select id="base"></select></label><button id="reset">Đặt lại</button></div>
+<div id="rank" class="table"></div>
+<p class="note" id="sensitivity"></p>
+</section>
+<section>
+<div class="line"><h2>Điểm phạt theo thời tiết</h2><select aria-label="Bộ điều khiển cần phân tích" id="pick"></select></div>
+<div class="legend"><span><i class="comfort"></i>Tiện nghi</span><span><i class="cost"></i>Chi phí</span><span><i class="carbon"></i>Carbon</span><span>┊ Mục tiêu 0,008</span></div>
+<div id="bars"></div><p id="insight" class="foot"></p>
+<p class="note">Các cột thể hiện điểm trung bình trong nhóm. Mục tiêu 0,008 áp dụng cho trung bình chung. Thay đổi tòa nhà ở bảng trên để xem từng trường hợp.</p>
+</section>
+<section>
+<div class="line"><h2>Điểm từng kịch bản</h2><button id="download">Tải 60 kết quả CSV</button></div>
+<p class="note">Sắp xếp từ ca bị phạt nhiều nhất của bản đang chọn. Ô xanh là điểm thấp nhất hàng. Chênh lệch âm có lợi cho bản đang chọn.</p>
+<div class="table" id="cases"></div>
+</section>
+<section class="twocol">
+<div><h3>Ưu tiên hai ca ở tòa 0651</h3><p>Denver và Fairbanks ở tòa này chiếm 31,87% tổng phạt của Thermal. Phần carbon riêng hai ca lần lượt là 0,01607 và 0,01517. Cần ghi công suất nồi hơi, công suất quạt, nhiệt độ nước và phạt từng bước để xác định thời điểm có thể tiết kiệm.</p></div>
+<div><h3>Đổi bản theo kịch bản có giới hạn</h3><p>Nếu biết trước kết quả và chọn bản tốt nhất cho từng ca trong bốn bản, điểm chỉ xuống 0,00984606. Muốn đạt 0,008 cần thay đổi quyết định trong từng bước. Nếu giữ nguyên 9 ca khác, 6 ca Denver và Fairbanks cần giảm điểm trung bình khoảng 28,96% so với Thermal.</p></div>
+</section>
+<footer>Validation local · 3 tòa × 5 cửa sổ thời tiết × 8.640 bước cho mỗi bản. Các thẻ đầu trang và nhận xét cuối trang dùng toàn bộ 15 ca. Các bảng và biểu đồ dùng bộ lọc. V6 dùng lại kết quả đã đối chiếu dữ liệu, mã đánh giá, môi trường và chữ ký. Tập này đã dùng để so sánh các bản. Chưa đo holdout mới hay điểm Kaggle của V7.</footer>
+</main>
+<script>
+const data=[["0611","atlanta_4","hybrid_v6_energy",0.009128597977740826,0.0015369030549493108,0.005942702243402716,0.0016489925861309148,19.67617368058267,46.0155000037048],["0611","atlanta_4","team_v42_fd7cff9",0.005541450672020932,0.000012591826100968899,0.004484506582455764,0.0010443521868423802,2.511418773179617,19.94600000034552],["0611","atlanta_4","v7_thermal",0.005566652620473915,0.00006294806553258528,0.004464085301546719,0.0010396191721866793,1.4440539699366868,11.691899999277666],["0611","atlanta_4","v7_online",0.005534523816941546,0.000004584803090226624,0.004485359336855932,0.0010445795904873338,2.7599601503694697,18.949399993289262],["0611","denver_1","hybrid_v6_energy",0.02342850730555744,0.0016623358195402276,0.0063261450108292715,0.015440026151399038,6.137754120361563,17.915600001288112],["0611","denver_1","team_v42_fd7cff9",0.015325335695256273,0.0005338710939945621,0.0043354656575400035,0.010455998729959098,1.2086499188255941,9.914700000081211],["0611","denver_1","v7_thermal",0.015281823503619124,0.0005678003573831319,0.004327044375690529,0.01038697853498135,1.1583859258078317,9.273199990275316],["0611","denver_1","v7_online",0.015312649303706183,0.000522669531148179,0.004335333931538157,0.010454645643988885,1.3506327546986507,11.281899991445243],["0611","fairbanks_3","hybrid_v6_energy",0.020488361680303636,0.0018075813044288415,0.0050231637083771475,0.013657616404900283,6.072194085684007,18.362800001341384],["0611","fairbanks_3","team_v42_fd7cff9",0.014436465588049903,0.00018328591938849154,0.0038723215222192246,0.010380857959844886,1.2366634374555159,13.627799999085255],["0611","fairbanks_3","v7_thermal",0.0144036681881788,0.00022301683045504857,0.0038714333061384437,0.010309217849991977,1.2470827198672783,6.9912999897496775],["0611","fairbanks_3","v7_online",0.014422143857603521,0.00017443973903104236,0.0038708769782622695,0.010376826945964913,1.3790645369513017,9.852999995928258],["0611","phoenix_7","hybrid_v6_energy",0.007186409321889187,0.0017085309327260734,0.004129155333641714,0.0013487229966441998,5.176926770838219,19.038200000068173],["0611","phoenix_7","team_v42_fd7cff9",0.003787719468146141,0.00004160972375494032,0.0030077353072983514,0.0007383743779913018,2.7359799536582243,21.992099995259196],["0611","phoenix_7","v7_thermal",0.003773822003581036,0.00008276131901293006,0.0029634249629919007,0.0007276356696349341,1.4320434838029743,11.96019999042619],["0611","phoenix_7","v7_online",0.003784595206743204,0.00003816656191542595,0.003008026192631015,0.0007384023897041491,2.7773801619938845,21.749699997599237],["0611","singapore_2","hybrid_v6_energy",0.011992497660692068,0.0028100748642964786,0.0072419335060355285,0.001940489190713665,6.244467847219918,18.524099999922328],["0611","singapore_2","team_v42_fd7cff9",0.006648658517300408,0.000011953229036839108,0.005363242875487485,0.0012734623142973943,2.4962596759804807,18.883500000811182],["0611","singapore_2","v7_thermal",0.006662667026179168,0.00005472635054183064,0.0053399910053421205,0.0012679495751884702,1.4522143055425356,9.956199995940551],["0611","singapore_2","v7_online",0.006643583569848856,0.000006259784506699468,0.005363710953291205,0.0012736127338641775,2.6222723611445637,17.737199988914654],["0651","atlanta_4","hybrid_v6_energy",0.011278729033593091,0.00142570157677822,0.007723082084192656,0.0021299452441848445,6.844505243060229,25.335699996503536],["0651","atlanta_4","team_v42_fd7cff9",0.007075628209532951,0.00003891246627777249,0.00570867997554818,0.001328035655294567,2.861603599440396,22.619099996518344],["0651","atlanta_4","v7_thermal",0.007103598167203379,0.00009987558873358764,0.005681890703774807,0.0013218317621515982,1.4818305902449707,10.37499999802094],["0651","atlanta_4","v7_online",0.007061573798929867,0.000023479950565562807,0.005709800078422153,0.0013282936634162437,3.007373425959856,23.94569999887608],["0651","denver_1","hybrid_v6_energy",0.03683242425407756,0.0025179737399753277,0.01001745236145628,0.02429699766607473,15.448351319423637,106.63660000136588],["0651","denver_1","team_v42_fd7cff9",0.025302027293004046,0.002321176132768937,0.006839332956450243,0.016141517901095886,1.4787633218458252,15.006599991465919],["0651","denver_1","v7_thermal",0.02524267269975416,0.0023495812799827556,0.006827854484126824,0.01606523662605175,1.426181701481255,10.275799999362789],["0651","denver_1","v7_online",0.025248569331715855,0.0022740852611256917,0.0068366077735024155,0.01613787597241719,1.6837726272401428,16.669399992679246],["0651","fairbanks_3","hybrid_v6_energy",0.030035620722042546,0.00246165726772797,0.007467238476705294,0.02010672458019338,10.981804907372087,145.44349999778206],["0651","fairbanks_3","team_v42_fd7cff9",0.021899927242474946,0.0008542621397664968,0.005812403632702701,0.015233261168102004,1.490445659692341,14.457500001299195],["0651","fairbanks_3","v7_thermal",0.021907470667194513,0.0009211808574199027,0.005819939470142008,0.01516635002797125,1.46863732634133,13.857099998858757],["0651","fairbanks_3","v7_online",0.021862838245864418,0.0008296517457013389,0.005807576275965999,0.01522560992411255,1.6058173031625402,14.112100005149841],["0651","phoenix_7","hybrid_v6_energy",0.008623070186688522,0.001610953176456947,0.00527328574462269,0.0017388311760764162,6.237511238427268,25.04860000044573],["0651","phoenix_7","team_v42_fd7cff9",0.004823707144457132,0.00008077432202023506,0.003792736401186019,0.0009501963521272138,3.011705821799532,21.342199994251132],["0651","phoenix_7","v7_thermal",0.0047901858574677875,0.00014793489368457633,0.0037122536840257687,0.0009299972126363478,1.6957510531904485,16.61940000485629],["0651","phoenix_7","v7_online",0.004808663678566231,0.00006552036240951048,0.003793216400723573,0.0009499268424635385,3.273530821760923,22.391799997421913],["0651","singapore_2","hybrid_v6_energy",0.015021709672126033,0.0028094053636946907,0.009570019135061449,0.0026422850132095314,7.99488287037733,21.352499999920838],["0651","singapore_2","team_v42_fd7cff9",0.00856827158372179,0.00008474057424795188,0.006857358772204849,0.0016261721151790305,3.0995960533026072,23.095099997590296],["0651","singapore_2","v7_thermal",0.008579158430836637,0.00013325507533149447,0.0068269250752220475,0.001618978154329687,1.877380543959993,13.4301000070991],["0651","singapore_2","v7_online",0.008550430558811105,0.00006606920961517227,0.0068580197006096535,0.0016263415276681391,3.415473483792758,21.10969999921508],["0690","atlanta_4","hybrid_v6_energy",0.008594229267324678,0.0015481011296065961,0.0054892345232797155,0.0015568935171968812,11.086574224584554,33.33099999872502],["0690","atlanta_4","team_v42_fd7cff9",0.005238500354694022,0.000013230405031374847,0.004239770080199151,0.0009854997939235785,5.596582858822364,61.35040000663139],["0690","atlanta_4","v7_thermal",0.005269081759567261,0.00006657279948968611,0.0042212976614144125,0.0009812112232713863,2.9058649189041548,20.631500010495074],["0690","atlanta_4","v7_online",0.005232091105512861,0.000005992808800650834,0.004240439418964093,0.0009856588021922863,5.582325080993339,38.340400002198294],["0690","denver_1","hybrid_v6_energy",0.016055816643171492,0.0013912471862493909,0.004320479366963031,0.010344089888067455,12.808295706059248,31.445299995539244],["0690","denver_1","team_v42_fd7cff9",0.009989031169190941,0.00023195240581443282,0.002892134017442101,0.006864944611455896,2.3402030093300845,21.65170000807848],["0690","denver_1","v7_thermal",0.009908443809210294,0.000326398975078708,0.002815286387842408,0.006766758307730498,2.211160289361605,18.049500009510666],["0690","denver_1","v7_online",0.009983977914357922,0.0002274917769548495,0.0028927709593247358,0.006863715034515883,2.6011659954764146,35.691099998075515],["0690","fairbanks_3","hybrid_v6_energy",0.014725857684883253,0.001559200270626323,0.003588044277650969,0.009578612935858263,12.402605636547108,29.497100003936794],["0690","fairbanks_3","team_v42_fd7cff9",0.00974936166500534,0.0001515561234753091,0.0026429571524661214,0.006954848235719995,2.237005127259787,20.46600000176113],["0690","fairbanks_3","v7_thermal",0.009678669496713189,0.00023644837844751288,0.002575980878880696,0.006866240102797336,2.1413016668163807,16.12569999997504],["0690","fairbanks_3","v7_online",0.009749048050511216,0.00014895952041562948,0.0026451307728191384,0.0069549576148318255,2.643445682824003,19.446799997240305],["0690","phoenix_7","hybrid_v6_energy",0.007293467084375354,0.0019459151377679033,0.004014961844524988,0.001332590036365245,17.156665324044432,92.99770000507124],["0690","phoenix_7","team_v42_fd7cff9",0.003705455105774949,0.000019379321745741878,0.002969613601319442,0.0007164621230300736,5.854381319581821,45.560200000181794],["0690","phoenix_7","v7_thermal",0.0036993493030612547,0.00006355852233761055,0.0029288679391550393,0.0007069227850523615,2.9368045140101997,21.71589998761192],["0690","phoenix_7","v7_online",0.0037050075043448824,0.000016644332147843618,0.002971517690785049,0.0007168454260116471,5.9739898726210985,46.539500006474555],["0690","singapore_2","hybrid_v6_energy",0.011174540276907565,0.002815665579255145,0.0064948477116709745,0.0018640268944611295,36.41316888888553,95.71809999761172],["0690","singapore_2","team_v42_fd7cff9",0.006029912313611979,0.00000721192393937997,0.004867624531608994,0.0011550757643120132,5.60136068295294,41.2369999976363],["0690","singapore_2","v7_thermal",0.006054959054230678,0.0000560977278217087,0.004848364031963467,0.0011504972042508449,3.069893772997737,24.560999998357147],["0690","singapore_2","v7_online",0.006027285048505946,0.000003981202165307364,0.0048681038879229265,0.0011551998716773707,6.113109675869863,41.34659998817369]];
+const ids=['hybrid_v6_energy','team_v42_fd7cff9','v7_thermal','v7_online'];
+const names=['V6 Energy','TeamV2 v4.2','V7 Thermal','V7 Online'];
+const labels={atlanta_4:'Atlanta',denver_1:'Denver',fairbanks_3:'Fairbanks',phoenix_7:'Phoenix',singapore_2:'Singapore'};
+const $=id=>document.getElementById(id), fmt=(x,n=8)=>x.toFixed(n).replace('.',','),mean=(arr,i)=>arr.reduce((s,r)=>s+r[i],0)/arr.length;
+const opts=ids.map((v,i)=>'<option value="'+v+'">'+names[i]+'</option>').join('');
+$('base').innerHTML=opts;$('pick').innerHTML=opts;
+const table=(header,body)=>'<table><thead><tr>'+header.map(t=>'<th>'+t+'</th>').join('')+'</tr></thead><tbody>'+body.map(row=>'<tr>'+row.map(t=>'<td'+(Array.isArray(t)?' class="'+t[1]+'">'+t[0]:'>'+t)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+function reset(){$('building').value='';$('base').value=ids[1];$('pick').value=ids[2];render()}
+function render(){
+ const chosen=$('pick').value,base=$('base').value,rows=data.filter(r=>!$('building').value||r[0]===$('building').value);
+ const by=id=>rows.filter(r=>r[2]===id), score=(r,id)=>rows.find(q=>q[0]===r[0]&&q[1]===r[1]&&q[2]===id)[3];
+ const ranking=ids.map(id=>[id,mean(by(id),3)]).sort((a,b)=>a[1]-b[1]);
+ $('rank').innerHTML=table(['Phiên bản','Điểm ↓','Giảm điểm','Số ca thắng','Tiện nghi','Chi phí','Carbon','Độ trễ TB'],ranking.map(([id,s],j)=>{
+  const group=by(id),diff=100*(1-s/mean(by(base),3));
+  return [names[ids.indexOf(id)],[fmt(s),j?'':'best'],id===base?'—':[fmt(diff,3)+'%',diff>0?'up':'down'],id===base?'—':group.filter(r=>r[3]<score(r,base)).length+'/'+group.length,...[4,5,6].map(i=>fmt(mean(group,i),7)),fmt(mean(group,7),2)+' ms']
+ }));
+ const group=by(chosen),short=names[ids.indexOf(chosen)],nBase=names[ids.indexOf(base)];
+ const climates=Object.keys(labels).map(w=>[w,group.filter(r=>r[1]===w)]).sort((a,b)=>mean(b[1],3)-mean(a[1],3));
+ const scale=Math.max(.009,Math.ceil(mean(climates[0][1],3)*1000)/1000);
+ $('bars').innerHTML=climates.map(([w,g])=>'<div class="chartrow"><span>'+labels[w]+'</span><div class="bar" style="--target:'+(.008/scale*100)+'%">'+['comfort','cost','carbon'].map((name,j)=>'<i class="'+name+'" style="width:'+mean(g,j+4)/scale*100+'%" title="'+['Tiện nghi','Chi phí','Carbon'][j]+' '+fmt(mean(g,j+4))+'"></i>').join('')+'</div><span class="value">'+fmt(mean(g,3),6)+'</span></div>').join('');
+ const cold=group.filter(r=>['denver_1','fairbanks_3'].includes(r[1]));
+ $('insight').textContent=short+' có '+fmt((mean(group,5)+mean(group,6))/mean(group,3)*100,2)+'% điểm phạt đến từ chi phí và carbon. Denver cùng Fairbanks chiếm '+fmt(40*mean(cold,3)/mean(group,3),2)+'% tổng điểm của nhóm đang xem.';
+ $('sensitivity').textContent='Trung bình của '+group.length+' ca trên mỗi bản. Cột giảm điểm và số ca thắng lấy '+nBase+' làm mốc.';
+ $('cases').innerHTML=table(['Tòa · Thời tiết',...names,'Δ '+short+' so với '+nBase],group.sort((a,b)=>b[3]-a[3]).map(r=>{
+  const values=ids.map(id=>score(r,id)),diff=r[3]-score(r,base);
+  return [r[0]+' · '+labels[r[1]]+' '+r[1].split('_')[1],...values.map(v=>[fmt(v),v===Math.min(...values)?'best':'']),[diff===0?'—':(diff>0?'+':'')+fmt(diff),diff===0?'':diff<0?'up':'down']]
+ }));
+}
+for(const id of ['base','pick','building'])$(id).onchange=render;
+$('reset').onclick=reset;
+$('download').onclick=()=>{
+ const header='building,weather,policy,score,comfort_penalty,cost_penalty,carbon_penalty,mean_policy_ms,max_policy_ms';
+ const file=new Blob([[header,...data.map(r=>['building_public30_validation_'+r[0],...r.slice(1)].join(','))].join('\r\n')],{type:'text/csv;charset=utf-8'});
+ const link=document.createElement('a');link.href=URL.createObjectURL(file);link.download='validation_v7_60.csv';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1500)
+};
+reset();
+</script>
+</body>
+</html>

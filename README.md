@@ -403,6 +403,93 @@ Progress and logs are under `training_runs/v3_round`. Train results go to
 qualified validation results go to `training_runs/mpc_validation_v3`.
 V2 remains the validated reference until a complete comparison supports V3.
 
+## V4 architecture experiments
+
+Run from `starter-kit` with the existing virtual environment:
+
+```powershell
+.\.venv\Scripts\python.exe -u .\run_mpc_v4.py --workers 4
+
+# A second terminal only observes the existing run.
+.\.venv\Scripts\python.exe .\run_mpc_v4.py --watch
+```
+
+The driver verifies the frozen Public30 Fast control, fits bounded Ridge models
+on the same 60 public training rollouts with equal building weights, and freezes
+seven independent ablations. Existing Fast source, weights and notebook stay
+unchanged.
+
+| Variant | Change relative to Fast |
+| --- | --- |
+| `water` | Demand-based shared water coordination |
+| `state` | Global and local candidates use the same delay-corrected state |
+| `planner` | Both planner changes |
+| `cost` | Constrained reward-component coefficients only |
+| `thermal` | Constrained thermal prior only |
+| `physical` | Both constrained model parts and both planner changes |
+| `guarded` | Physical variant plus a causal per-zone RLS confidence gate |
+
+Smoke checks cover two training scenarios for 288 steps and are execution
+checks only. Every policy then runs all 15 generated validation scenarios for
+8,640 steps each. Selection requires zero fallbacks and the mean of per-scenario
+mean/P95 inference latency at most 1.25 times Fast. Reports include paired
+building/climate results. Fast and the selected policy then run the existing
+10 local holdout scenarios; if Fast wins, only Fast is run there. Those weather
+strips were inspected in earlier experiments, so this is an additional local
+check, not a pristine unseen-weather holdout. No Kaggle submission is made.
+
+Results and logs are in `training_runs/mpc_v4_round`. Completed full episodes
+can be reused when resuming the same protocol. Incomplete episodes restart.
+Keep simulator/evaluator code, dependencies and inputs unchanged during a run;
+the frozen policy bundle pins inference separately from the runtime fingerprint.
+The evaluator stores exact reward components, action changes and aggregated
+causal one-step prediction errors without recomputing reward. Constrained
+prior stability checks concern HVAC-off temperature contrast only, not the
+stability of the entire adaptive controller. Gateway runtime remains a separate
+release check.
+
+## V5 zone-control experiments
+
+Two standalone candidates replace the mean-AHU feedback restriction:
+
+- `zone_v5_demand`: per-zone PI requests, hysteresis, anti-windup and a shared
+  demand allocator that can activate every needed AHU. The allocator minimizes
+  feasible pressure for its airflow target and coordinates reheat/hot water.
+- `zone_v5_adaptive`: the same allocator with a four-parameter model and
+  disturbance estimate per zone, learned causally online. A short inverse
+  forecast chooses heat requests; PI remains the backup during model warm-up
+  or when identification lacks confidence. No offline fitted model is required.
+
+Room area, AHU capacity and coil Kv are engineering priors where the public
+metadata omits them. Commanded tank temperature is not treated as immediately
+available hot water. Only public metadata, sensor history and applied actions
+are used; models reset for every episode.
+
+```powershell
+.\.venv\Scripts\python.exe .\run_zone_v5.py --workers 1
+
+# Observe the existing job in a second terminal.
+.\.venv\Scripts\python.exe .\run_zone_v5.py --watch
+```
+
+The driver waits for V4 holdout to finish and release its lock. It also waits
+when Windows commit headroom is below 6 GiB per worker, available RAM below
+1.5 GiB, or free disk space below 2 GiB on C / 5 GiB on the workspace drive.
+Temporary and compilation caches are directed to `.cache/zone_v5` on D; Windows
+still manages its own pagefile separately.
+
+Six new execution smoke episodes cover three TRAIN scenarios for 864 steps.
+The two candidates then run 30 new full validation episodes. The existing 15
+Fast reference episodes are verified against their original signatures, frozen
+inputs, simulator and dependency identity, and reused without rewriting or
+rerunning them. Reports include matched scores, climate/building regressions,
+reward components and descriptive inference timings. The driver does not use
+holdout scores to tune V5 or submit anything to Kaggle.
+
+Artifacts and progress are under `training_runs/zone_v5_round`. Offline
+`verify_zone_v5.py` checks frozen/live parity and the 9-AHU counterexample; its
+report is diagnostic only and must not be interpreted as a simulator score.
+
 ## License / attribution
 
 Apache License 2.0 (see `LICENSE`). Builds on Google's open-source Smart
