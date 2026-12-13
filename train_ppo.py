@@ -99,79 +99,93 @@ def _interleave_temp_bucket(dirs: list[Path], rng: random.Random) -> list[str]:
 def partition_scenarios_balanced(
     all_dirs: list[Path], num_workers: int, seed: int = 42
 ) -> list[list[str]]:
-    """Chia kịch bản cân bằng Lạnh sâu (<5C ~25%) + Nóng (>=25C) + Ôn hòa (5..25C) qua mọi lượt Worker."""
+    """Chia kịch bản phân tầng 5 miền khí hậu cho Worker song song (chống quên Rét sâu & Cực nóng ở v5.3).
+
+    Với >= 4 Worker và đủ dữ liệu 5 miền:
+    - Worker 0: quay vòng 2 Rét sâu (<-5C) : 1 Lạnh (-5..8C) -> giữ tải rét sâu liên tục mỗi lượt.
+    - Worker 1: quay vòng 1 Cực nóng (>=32C) : 1 Nóng (25..32C) -> giữ tải Phoenix cực nóng liên tục.
+    - Worker 2: xen kẽ phần Lạnh (-5..8C) & Nóng (25..32C) còn lại để bao phủ đủ 60 kịch bản.
+    - Worker 3+: đảm nhận nhóm Ôn hòa (8..25C).
+    """
     rng = random.Random(seed)
-    grouped: dict[str, list[Path]] = {"freeze": [], "hot": [], "moderate": []}
+    arctic: list[Path] = []
+    cold: list[Path] = []
+    mild: list[Path] = []
+    warm: list[Path] = []
+    ext_hot: list[Path] = []
+
     for d in all_dirs:
         t_c = weather_mean_temp_c(d.name)
-        if t_c < 5.0:
-            grouped["freeze"].append(d)
-        elif t_c >= 25.0:
-            grouped["hot"].append(d)
+        if t_c < -5.0:
+            arctic.append(d)
+        elif t_c < 8.0:
+            cold.append(d)
+        elif t_c < 25.0:
+            mild.append(d)
+        elif t_c < 32.0:
+            warm.append(d)
         else:
-            grouped["moderate"].append(d)
+            ext_hot.append(d)
 
-    ordered: dict[str, list[str]] = {
-        b: _interleave_temp_bucket(lst, rng) for b, lst in grouped.items()
-    }
-    queues: list[list[str]] = [[] for _ in range(num_workers)]
-    freeze = ordered["freeze"]
-    hot = ordered["hot"]
-    moderate = ordered["moderate"]
+    arc_s = _interleave_temp_bucket(arctic, rng)
+    cld_s = _interleave_temp_bucket(cold, rng)
+    mld_s = _interleave_temp_bucket(mild, rng)
+    wrm_s = _interleave_temp_bucket(warm, rng)
+    hot_s = _interleave_temp_bucket(ext_hot, rng)
 
-    if num_workers <= 1:
-        pos_f = pos_h = pos_m = 0
-        while pos_f < len(freeze) or pos_h < len(hot) or pos_m < len(moderate):
-            if pos_f < len(freeze):
-                queues[0].append(freeze[pos_f])
-                pos_f += 1
-            if pos_h < len(hot):
-                queues[0].append(hot[pos_h])
-                pos_h += 1
-            if pos_m < len(moderate):
-                queues[0].append(moderate[pos_m])
-                pos_m += 1
+    queues: list[list[str]] = [[] for _ in range(max(1, num_workers))]
+    if num_workers >= 4 and arc_s and hot_s:
+        # Worker 0: 2 Arctic : 1 Cold (luôn phủ rét sâu ở 2/3 số kịch bản)
+        w0_len = max(18, len(arc_s) * 2)
+        ia = ic = 0
+        for s in range(w0_len):
+            if s % 3 != 2 or not cld_s:
+                queues[0].append(arc_s[ia % len(arc_s)])
+                ia += 1
+            else:
+                queues[0].append(cld_s[ic % len(cld_s)])
+                ic += 1
+
+        # Worker 1: 1 Extreme-Hot : 1 Warm (luôn phủ cực nóng >= 32C ở 1/2 số kịch bản)
+        w1_len = max(18, len(hot_s) * 3)
+        ie = iw = 0
+        for s in range(w1_len):
+            if s % 2 == 0 or not wrm_s:
+                queues[1].append(hot_s[ie % len(hot_s)])
+                ie += 1
+            else:
+                queues[1].append(wrm_s[iw % len(wrm_s)])
+                iw += 1
+
+        # Worker 2: xen kẽ Cold & Warm (ưu tiên phần tử chưa xuất hiện ở đầu W0/W1)
+        cw_pool: list[str] = []
+        max_cw = max(len(cld_s), len(wrm_s))
+        for i in range(max_cw):
+            if i < len(cld_s):
+                cw_pool.append(cld_s[(ic + i) % len(cld_s)])
+            if i < len(wrm_s):
+                cw_pool.append(wrm_s[(iw + i) % len(wrm_s)])
+        if not cw_pool:
+            cw_pool = list(mld_s) if mld_s else [d.as_posix() for d in all_dirs]
+        queues[2] = cw_pool
+
+        # Worker 3+: Ôn hòa (fallback nếu trống)
+        rem_pool = list(mld_s) if mld_s else [d.as_posix() for d in all_dirs]
+        for i, p_str in enumerate(rem_pool):
+            queues[3 + (i % (num_workers - 3))].append(p_str)
         return queues
 
-    pos_f = pos_h = pos_m = 0
-    slot = 0
-
-    def _rem_nf() -> int:
-        return max(0, len(hot) - pos_h) + max(0, len(moderate) - pos_m)
-
-    while _rem_nf() > 0 or pos_f < len(freeze):
-        slot_items: list[str] = []
-        if freeze and (pos_f < len(freeze) or (_rem_nf() > 0 and (num_workers >= 3 or slot % 2 == 0))):
-            slot_items.append(freeze[pos_f % len(freeze)])
-            pos_f += 1
-
-        if len(slot_items) < num_workers and hot and (pos_h < len(hot) or _rem_nf() > 0):
-            slot_items.append(hot[pos_h % len(hot)])
-            pos_h += 1
-
-        while len(slot_items) < num_workers:
-            rem_h = max(0, len(hot) - pos_h)
-            rem_m = max(0, len(moderate) - pos_m)
-            if rem_m > 0 and rem_m >= rem_h:
-                slot_items.append(moderate[pos_m])
-                pos_m += 1
-            elif rem_h > 0:
-                slot_items.append(hot[pos_h])
-                pos_h += 1
-            elif pos_f < len(freeze):
-                slot_items.append(freeze[pos_f])
-                pos_f += 1
-            else:
-                break
-
-        if not slot_items:
-            break
-
-        rot = (slot * max(1, num_workers - 1)) % num_workers
-        for i, path_str in enumerate(slot_items):
-            queues[(rot + i) % num_workers].append(path_str)
-        slot += 1
-
+    # Fallback cho < 4 Worker (hoặc --no-generated thiếu dải): rải tròn xen kẽ đều 5 miền
+    tiers = [lst for lst in (arc_s, hot_s, cld_s, wrm_s, mld_s) if lst]
+    merged: list[str] = []
+    if tiers:
+        max_t = max(len(lst) for lst in tiers)
+        for col in range(max_t):
+            for lst in tiers:
+                if col < len(lst):
+                    merged.append(lst[col])
+    for i, p_str in enumerate(merged):
+        queues[i % len(queues)].append(p_str)
     return queues
 
 
@@ -1217,14 +1231,14 @@ def _save_ckpt(path: Path, payload: dict[str, Any]) -> None:
 def main() -> None:
     wall_start = time.time()
     parser = argparse.ArgumentParser(
-        description="Train Spatio-Temporal Hybrid GNN-GRU v5.2 / v4.4 with Parallel PPO"
+        description="Train Spatio-Temporal Hybrid GNN-GRU v5.3 / v4.4 with Parallel PPO"
     )
     parser.add_argument(
         "--base-policy",
         type=str,
         choices=["team_v1", "team_v2"],
         default="team_v2",
-        help="Chính sách nền cho PPO Residual (mặc định team_v2 = v5.2; team_v1 = v4.4)",
+        help="Chính sách nền cho PPO Residual (mặc định team_v2 = v5.3; team_v1 = v4.4)",
     )
     parser.add_argument(
         "--val-preset",
@@ -1253,13 +1267,13 @@ def main() -> None:
         "--residual-scale",
         type=float,
         default=None,
-        help="Biên độ tinh chỉnh tối đa quanh Base Policy (mặc định: 0.30 cho team_v2, 0.45 cho team_v1, hoặc giữ theo checkpoint khi resume)",
+        help="Biên độ tinh chỉnh tối đa quanh Base Policy (mặc định: 0.15 cho team_v2, 0.45 cho team_v1, hoặc giữ theo checkpoint khi resume)",
     )
     parser.add_argument(
         "--lr",
         type=float,
         default=None,
-        help="Learning rate đỉnh của AdamW (mặc định: 8e-5 cho team_v2; 2e-4 cho team_v1)",
+        help="Learning rate đỉnh của AdamW (mặc định: 5e-5 cho team_v2; 2e-4 cho team_v1)",
     )
     parser.add_argument("--lr-min-frac", type=float, default=0.15, help="LR cuối = lr x frac")
     parser.add_argument("--ppo-epochs", type=int, default=3)
@@ -1267,7 +1281,7 @@ def main() -> None:
         "--target-kl",
         type=float,
         default=None,
-        help="Ngưỡng phanh sớm approx_kl của PPO (mặc định: 0.012 cho team_v2; 0.015 cho team_v1)",
+        help="Ngưỡng phanh sớm approx_kl của PPO (mặc định: 0.010 cho team_v2; 0.015 cho team_v1)",
     )
     parser.add_argument(
         "--gamma", type=float, default=0.98,
@@ -1307,15 +1321,15 @@ def main() -> None:
     )
     parser.add_argument(
         "--gate-abs-tol", type=float, default=None,
-        help="Ngưỡng chênh tuyệt đối MAE tối thiểu mới kích hoạt từ chối ở cổng Validation (mặc định: 0.005 cho team_v2; 0.0 cho team_v1)",
+        help="Ngưỡng chênh tuyệt đối MAE tối thiểu mới kích hoạt từ chối ở cổng Validation (mặc định: 0.002 cho team_v2; 0.0 cho team_v1)",
     )
     parser.add_argument(
         "--adv-std-floor", type=float, default=None,
-        help="Sàn std chuẩn hóa Advantage mỗi Worker (mặc định: 0.01 cho team_v2; 0.05 cho team_v1)",
+        help="Sàn std chuẩn hóa Advantage mỗi Worker (mặc định: 0.008 cho team_v2; 0.05 cho team_v1)",
     )
     parser.add_argument(
         "--raw-l2-coef", type=float, default=None,
-        help="Hệ số phạt L2 trên raw residual đang bật (mặc định: 1e-4 cho team_v2; 1e-3 cho team_v1)",
+        help="Hệ số phạt L2 trên raw residual đang bật (mặc định: 2e-4 cho team_v2; 1e-3 cho team_v1)",
     )
     parser.add_argument(
         "--no-generated", action="store_true",
@@ -1324,6 +1338,10 @@ def main() -> None:
     parser.add_argument(
         "--max-hours", type=float, default=11.0,
         help="Tự động chấm Validation, lưu file và thoát sạch trước mốc 12h của Kaggle (0 = tắt)",
+    )
+    parser.add_argument(
+        "--lr-horizon-hours", type=float, default=None,
+        help="Tổng số giờ cho lịch cosine LR xuyên suốt nhiều phiên tách (mặc định: max(10.5, max_hours) nếu max_hours>0)",
     )
     parser.add_argument(
         "--resume-from", type=Path, default=None,
@@ -1373,6 +1391,7 @@ def main() -> None:
     history_csv = args.save_path.with_name("val_history.csv")
 
     prev_completed_iters = 0
+    prev_elapsed_hours = 0.0
     resumed_successfully = False
     resumed_unlocked = False
     ckpt_residual_scale: float | None = None
@@ -1423,11 +1442,11 @@ def main() -> None:
         except Exception:
             preloaded_ckpt = None
 
-    base_lr = float(args.lr) if args.lr is not None else (8e-5 if base_policy_name == "team_v2" else 2e-4)
+    base_lr = float(args.lr) if args.lr is not None else (5e-5 if base_policy_name == "team_v2" else 2e-4)
     target_kl = (
         float(args.target_kl)
         if args.target_kl is not None
-        else (0.012 if base_policy_name == "team_v2" else 0.015)
+        else (0.010 if base_policy_name == "team_v2" else 0.015)
     )
 
     model = ResidualHeteroGNN(
@@ -1470,10 +1489,11 @@ def main() -> None:
                         print(f"Đã khôi phục trọng số EMA (ema_step={ema_step}) từ {train_ckpt_f.name}.")
                 resumed_unlocked = bool(ckpt.get("unlock_discrete", False))
                 if prev_completed_iters > 0:
+                    prev_elapsed_hours = float(ckpt.get("elapsed_hours", 0.0))
                     resumed_successfully = True
                     print(
                         f"Đã khôi phục nối tiếp từ {train_ckpt_f} (đã chạy {prev_completed_iters} vòng, "
-                        f"unlock_discrete={resumed_unlocked}, ver={ckpt.get('version', '?')})!"
+                        f"elapsed={prev_elapsed_hours:.2f}h, unlock_discrete={resumed_unlocked}, ver={ckpt.get('version', '?')})!"
                     )
                 else:
                     print(f"Đã nạp trọng số khởi tạo từ: {train_ckpt_f}")
@@ -1489,25 +1509,25 @@ def main() -> None:
     elif ckpt_residual_scale is not None:
         residual_scale = ckpt_residual_scale
     else:
-        residual_scale = 0.30 if base_policy_name == "team_v2" else 0.45
+        residual_scale = 0.15 if base_policy_name == "team_v2" else 0.45
     model.residual_scale = residual_scale
 
-    ver_str = "5.2" if base_policy_name == "team_v2" else "4.4"
+    ver_str = "5.3" if base_policy_name == "team_v2" else "4.4"
     base_label = "TeamV2" if base_policy_name == "team_v2" else "TeamV1"
     adv_std_floor = (
         float(args.adv_std_floor)
         if args.adv_std_floor is not None
-        else (0.01 if base_policy_name == "team_v2" else 0.05)
+        else (0.008 if base_policy_name == "team_v2" else 0.05)
     )
     raw_l2_coef = (
         float(args.raw_l2_coef)
         if args.raw_l2_coef is not None
-        else (1e-4 if base_policy_name == "team_v2" else 1e-3)
+        else (2e-4 if base_policy_name == "team_v2" else 1e-3)
     )
     gate_abs_tol = (
         float(args.gate_abs_tol)
         if args.gate_abs_tol is not None
-        else (0.005 if base_policy_name == "team_v2" else 0.0)
+        else (0.002 if base_policy_name == "team_v2" else 0.0)
     )
     val_protocol = (
         f"v{ver_str}|bp={base_policy_name}|{args.val_preset}|{','.join(short_key(d) for d in val_dirs)}"
@@ -1551,9 +1571,14 @@ def main() -> None:
             f"Lưu ý: --discrete-warmup-frac >= 1.0 -> ép khóa công tắc Bật/Tắt theo {base_label} (chỉ tối ưu Continuous)."
         )
 
+    lr_horizon_h = (
+        float(args.lr_horizon_hours)
+        if args.lr_horizon_hours is not None
+        else (max(10.5, float(args.max_hours)) if args.max_hours > 0 else 0.0)
+    )
     print(
         f"=== Huấn luyện v{ver_str} (base={base_policy_name}) | Device: {device} | Workers: {args.num_workers} | Safe-Stop: {args.max_hours:.1f}h "
-        f"| Guard: {args.safety_guard} | dual_regime={dual_regime} | thermo_guard={thermo_guard} "
+        f"| LR-Horizon: {lr_horizon_h:.1f}h (prev={prev_elapsed_hours:.2f}h) | Guard: {args.safety_guard} | dual_regime={dual_regime} | thermo_guard={thermo_guard} "
         f"| rs={residual_scale:.2f} | seq_len={args.seq_len} "
         f"| lr={base_lr:.1e} gamma={args.gamma:g} v_clip={v_clip:g} kl={target_kl:g} ema={args.ema_decay:g} "
         f"| adv_flr={adv_std_floor:g} l2={raw_l2_coef:g} abs_tol={gate_abs_tol:g} ==="
@@ -1579,10 +1604,12 @@ def main() -> None:
         base_policy_name=base_policy_name,
     )
 
+    lr_total_iters = total_iters if args.iters is None else (prev_completed_iters + total_iters)
+
     def progress_of(it_done: int) -> float:
-        p_it = it_done / max(1, total_iters)
-        if args.max_hours > 0:
-            p_time = (time.time() - wall_start) / 3600.0 / args.max_hours
+        p_it = (prev_completed_iters + it_done) / max(1, lr_total_iters)
+        if lr_horizon_h > 0.0:
+            p_time = (prev_elapsed_hours + (time.time() - wall_start) / 3600.0) / lr_horizon_h
             return min(1.0, max(p_it, p_time))
         return min(1.0, p_it)
 
@@ -1665,6 +1692,7 @@ def main() -> None:
 
             meta = {
                 "iter": global_it,
+                "elapsed_hours": float(prev_elapsed_hours + elapsed_h),
                 "base_policy": base_policy_name,
                 "unlock_discrete": unlock_disc,
                 "safety_guard": bool(args.safety_guard),
