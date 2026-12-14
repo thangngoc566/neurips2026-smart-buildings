@@ -10,6 +10,9 @@ Notebook GNN v6 dùng checkpoint vòng 8 và RLS học trực tuyến đã đư�
 Trainer `train_hierarchical_ppo.py` đã sửa lỗi chuyển scenario. Kiểm tra bằng
 `python -m unittest train_hierarchical_ppo_test -v`.
 
+[V8-C](dist/kaggle/gnn_v8c/SUBMIT_GNN_V8C.ipynb) dùng lại trọng số V6 và học thêm một hệ số bù sai số nhiệt độ cho mỗi phòng.
+[Kết quả chạy thử và cách kiểm tra](dist/kaggle/gnn_v8c/KET_QUA_V8C.md) ghi nhận sai số dự báo giảm, nhưng điểm phạt trung bình chưa tốt hơn V6.
+
 ---
 
 ## 1. Tổng Quan Nhanh Về Bài Toán & Mốc Thời Gian

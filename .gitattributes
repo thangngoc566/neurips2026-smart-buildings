@@ -3,4 +3,5 @@ smart_buildings/baselines/frozen_pid_kp035.py -text
 # Preserve notebook and checkpoint bytes used by release checksums.
 dist/kaggle/gnn_v6_online/** -text
 dist/kaggle/gnn_v6_online_separate/** -text
+dist/kaggle/gnn_v8c/** -text
 dist/kaggle/v7/SUBMIT_V7_*.ipynb -text

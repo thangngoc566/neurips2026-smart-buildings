@@ -1,0 +1,127 @@
+{
+  "gateway": {
+    "gateway_smoke_completed": true,
+    "policy_source_sha256": "197574e367570560283e8946191d8eec7d98f69ae1f895f4a83ce9654ad4e675",
+    "gateway_release": 2,
+    "notebook_purpose": "submission_draft",
+    "local_steps_per_scenario": 48,
+    "full_hidden_run_verified": false,
+    "python": "3.12.10",
+    "numpy": "2.0.2",
+    "elapsed_seconds": 15.46988859999692,
+    "note": "Short public-data gateway compatibility check; its score is not a full-episode benchmark.",
+    "fixture": "building_train_1/phoenix_5",
+    "fixture_source": "public_training",
+    "official_local_sdk": true,
+    "notebook_sha256": "df55845a99dfe4797225865f62003daa83f626d523c6969739adaa76685f6aba",
+    "rows": 1
+  },
+  "paired_short_simulation": {
+    "steps": 576,
+    "scores": {
+      "v6": 0.003578543130490491,
+      "v8c": 0.0035786785345963937
+    },
+    "scenarios": [
+      "building_train_1/phoenix_5",
+      "building_train_1/denver_7",
+      "building_train_1/fairbanks_1",
+      "building_train_1/singapore_8"
+    ],
+    "seed": 0,
+    "v6_sha256": "4407ab716642e9ae09ce5c422d5828ef8cf459332c0e12662f34a067cc1ca5b2",
+    "v8c_sha256": "df55845a99dfe4797225865f62003daa83f626d523c6969739adaa76685f6aba",
+    "improvement_percent": -0.0037837773911197914,
+    "wins": 1,
+    "full_validation": false,
+    "kaggle_submitted": false
+  },
+  "v6_reference": "Cached seed-0 public runs with V6 actions replayed exactly when V8-C feedback is disabled",
+  "average_temperature_errors": {
+    "v6_actual_actuator_mae_k": 0.004235663517416875,
+    "v8c_actual_actuator_mae_k": 0.0038254579456090303,
+    "v8c_before_adjustment_mae_k": 0.004235793856905941
+  },
+  "per_scenario": [
+    {
+      "scenario": "building_train_1/phoenix_5",
+      "v6_score": 0.008067814600912647,
+      "v8c_score": 0.00806831827503629,
+      "archived_v6_actions_matched": 576,
+      "v6_actual_actuator_mae_k": 0.006158975191587516,
+      "v8c_actual_actuator_mae_k": 0.0051361231041496406,
+      "v8c_before_adjustment_mae_k": 0.006159028386960835,
+      "v8c_max_adjustment_k": 0.08095740994941712,
+      "v8c_feedback_steps": 485,
+      "v8c_beta_updates": 573,
+      "v8c_rls_updates": 574,
+      "v8c_fallbacks": 0,
+      "v8c_invalid_forecasts": 0,
+      "weighted_penalty_delta_v8c_minus_v6": {
+        "comfort_regret": 0.0,
+        "energy_cost": 0.00023511498815986798,
+        "carbon_emission": 5.498938180503732e-05
+      }
+    },
+    {
+      "scenario": "building_train_1/denver_7",
+      "v6_score": 0.00022955052483868913,
+      "v8c_score": 0.00022952849465380295,
+      "archived_v6_actions_matched": 576,
+      "v6_actual_actuator_mae_k": 0.003324662166846876,
+      "v8c_actual_actuator_mae_k": 0.003043164565918688,
+      "v8c_before_adjustment_mae_k": 0.003325034384707359,
+      "v8c_max_adjustment_k": 0.039611113416981425,
+      "v8c_feedback_steps": 404,
+      "v8c_beta_updates": 573,
+      "v8c_rls_updates": 574,
+      "v8c_fallbacks": 0,
+      "v8c_invalid_forecasts": 0,
+      "weighted_penalty_delta_v8c_minus_v6": {
+        "comfort_regret": 3.1865240405798574e-06,
+        "energy_cost": -1.2827687705621593e-05,
+        "carbon_emission": -3.047636664678388e-06
+      }
+    },
+    {
+      "scenario": "building_train_1/fairbanks_1",
+      "v6_score": 0.0025857709034527135,
+      "v8c_score": 0.0025857996192320976,
+      "archived_v6_actions_matched": 576,
+      "v6_actual_actuator_mae_k": 0.00466960298531176,
+      "v8c_actual_actuator_mae_k": 0.004544832929717008,
+      "v8c_before_adjustment_mae_k": 0.004669596957905095,
+      "v8c_max_adjustment_k": 0.05236029012807348,
+      "v8c_feedback_steps": 502,
+      "v8c_beta_updates": 573,
+      "v8c_rls_updates": 574,
+      "v8c_fallbacks": 0,
+      "v8c_invalid_forecasts": 0,
+      "weighted_penalty_delta_v8c_minus_v6": {
+        "comfort_regret": 0.0,
+        "energy_cost": 5.0127505508701375e-06,
+        "carbon_emission": 1.1539459056741919e-05
+      }
+    },
+    {
+      "scenario": "building_train_1/singapore_8",
+      "v6_score": 0.003431036492757913,
+      "v8c_score": 0.003431067749463384,
+      "archived_v6_actions_matched": 576,
+      "v6_actual_actuator_mae_k": 0.0027894137259213475,
+      "v8c_actual_actuator_mae_k": 0.002577711182650786,
+      "v8c_before_adjustment_mae_k": 0.0027895156980504736,
+      "v8c_max_adjustment_k": 0.026909001233775598,
+      "v8c_feedback_steps": 388,
+      "v8c_beta_updates": 573,
+      "v8c_rls_updates": 574,
+      "v8c_fallbacks": 0,
+      "v8c_invalid_forecasts": 0,
+      "weighted_penalty_delta_v8c_minus_v6": {
+        "comfort_regret": -3.410977112486731e-05,
+        "energy_cost": 4.252567823903597e-05,
+        "carbon_emission": 9.587313837211564e-06
+      }
+    }
+  ]
+}
