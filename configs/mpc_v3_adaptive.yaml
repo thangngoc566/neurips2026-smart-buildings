@@ -1,8 +1,0 @@
-# Ablation A: only causal, per-zone thermal adaptation.
-horizon: 6
-adaptive: true
-adaptation_forgetting: 0.995
-adaptation_prior_variance: 4.0
-adaptation_correction_limit: 0.75
-adaptation_min_samples: 8
-local_search: false

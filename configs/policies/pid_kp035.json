@@ -1,7 +1,0 @@
-{
-  "schema_version": 1,
-  "name": "pid_kp035",
-  "source": "smart_buildings/baselines/frozen_pid_kp035.py",
-  "class_name": "TransferPolicy",
-  "sha256": "b8c6287da94ecd11fda50982f5c806f84786a863e5e794c38168c7eec8fd84b4"
-}
