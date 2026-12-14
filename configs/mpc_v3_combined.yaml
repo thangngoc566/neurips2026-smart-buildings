@@ -1,0 +1,12 @@
+# Ablation C: causal adaptation plus independent AHU search.
+horizon: 6
+adaptive: true
+adaptation_forgetting: 0.995
+adaptation_prior_variance: 4.0
+adaptation_correction_limit: 0.75
+adaptation_min_samples: 8
+local_search: true
+local_max_ahus: 2
+local_max_candidates: 12
+allow_off: true
+rest_tolerance_k: 0.25

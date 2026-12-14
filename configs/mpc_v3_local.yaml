@@ -1,0 +1,8 @@
+# Ablation B: only independent AHU search; shared thermal prior stays frozen.
+horizon: 6
+adaptive: false
+local_search: true
+local_max_ahus: 2
+local_max_candidates: 12
+allow_off: true
+rest_tolerance_k: 0.25
