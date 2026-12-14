@@ -1,0 +1,18 @@
+{
+  "name": "gnn_v6_online_iter8_separate",
+  "code_commit": "3c00f5eec6b07957153f1eb53a3db6873041ae6d",
+  "trained_iteration": 8,
+  "checkpoint_layout": "separate_dataset",
+  "checkpoint_filename": "hierarchical_gnn_inference.pt",
+  "inference_checkpoint_sha256": "106eeeb752f16a4ee1d6c1b453b46e7b285f4a9f8edfcb5af86447bd4ed2a029",
+  "inference_checkpoint_bytes": 1583451,
+  "policy_source_sha256": "9d61e9353fb842a19d047da8c5150a44b84fbd4d714897883289309feb53f665",
+  "notebook_sha256": "4407ab716642e9ae09ce5c422d5828ef8cf459332c0e12662f34a067cc1ca5b2",
+  "notebook_bytes": 175696,
+  "original_embedded_notebook_sha256": "1ef663a83f1020028e2df3089876f0364697af5a2a5c35459295e5c4948df29e",
+  "neural_weights_frozen": true,
+  "rls_online": true,
+  "use_rls_override": false,
+  "full_validation_completed": false,
+  "kaggle_submitted": false
+}

@@ -1,0 +1,9 @@
+{
+  "model": "gnn_v6_online_iter8_separate",
+  "version": "6.0",
+  "iteration": 8,
+  "sha256": "106eeeb752f16a4ee1d6c1b453b46e7b285f4a9f8edfcb5af86447bd4ed2a029",
+  "contains_gnn_and_weather_weights": true,
+  "neural_weights_frozen": true,
+  "rls_online": true
+}

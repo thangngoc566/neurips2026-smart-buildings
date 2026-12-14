@@ -1,0 +1,18 @@
+{
+  "policy_sha256": "9d61e9353fb842a19d047da8c5150a44b84fbd4d714897883289309feb53f665",
+  "notebook_bytes": 175696,
+  "weights_bytes": 1583451,
+  "weights_equal_to_embedded_release": true,
+  "action_pairs_equal": 144,
+  "missing_weights_rejected": true,
+  "wrong_weights_rejected": true,
+  "correct_copy_selected_among_duplicates": true,
+  "rls_coefficients_updated": true,
+  "neural_weights_unchanged": true,
+  "gateway_mock_rls_updates": {
+    "public": 46,
+    "hidden": 46
+  },
+  "official_gateway_executed": false,
+  "full_validation_completed": false
+}
