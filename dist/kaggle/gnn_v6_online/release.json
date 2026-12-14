@@ -1,0 +1,19 @@
+{
+  "name": "gnn_v6_online_iter8",
+  "code_commit": "3c00f5eec6b07957153f1eb53a3db6873041ae6d",
+  "original_checkpoint_sha256": "f33850c8f9072d54ca1ea3bdf481335c58946460a0aa939e9c42ed8f90699b99",
+  "original_checkpoint_bytes": 6217975,
+  "inference_checkpoint_sha256": "106eeeb752f16a4ee1d6c1b453b46e7b285f4a9f8edfcb5af86447bd4ed2a029",
+  "inference_checkpoint_bytes": 1583451,
+  "policy_source_sha256": "f8ffab3634758aa714ea9d4382795def4181ac5e0200591062032c300671ef2f",
+  "notebook_sha256": "1ef663a83f1020028e2df3089876f0364697af5a2a5c35459295e5c4948df29e",
+  "notebook_bytes": 2337603,
+  "trained_iteration": 8,
+  "macro_steps": 3,
+  "rls_online": true,
+  "neural_weights_frozen": true,
+  "use_rls_override": false,
+  "offline_validation_score": null,
+  "kaggle_submitted": false,
+  "full_validation_completed": false
+}

@@ -140,10 +140,12 @@ def _worker_process_loop(
     def get_or_advance_ep(force_next: bool = False) -> HierarchicalWorkerEpisode:
         nonlocal ep, q_idx
         if ep is None or force_next:
-            if ep is not None:
-                del ep
-                gc.collect()
+            # Record the first scenario before releasing the current episode.
             first_ep = ep is None
+            if ep is not None:
+                ep.env.close()
+                ep = None
+                gc.collect()
             scen = queue[q_idx % len(queue)]
             q_idx += 1
             ep = HierarchicalWorkerEpisode(

@@ -4,6 +4,12 @@ Chào mừng các thành viên! Đây là kho mã nguồn chung (**Private Repos
 
 > **Tài liệu gốc bằng tiếng Anh của Ban tổ chức** đã được giữ nguyên vẹn tại [README_OFFICIAL.md](README_OFFICIAL.md). Hãy đọc kỹ file này trước để cài đặt đúng môi trường và nắm quy chuẩn làm việc chung của nhóm.
 
+Notebook GNN v6 dùng checkpoint vòng 8 và RLS học trực tuyến đã được đóng gói tại
+[SUBMIT_GNN_V6_ONLINE.ipynb](dist/kaggle/gnn_v6_online/SUBMIT_GNN_V6_ONLINE.ipynb).
+Đọc [hướng dẫn nộp bài](dist/kaggle/gnn_v6_online/HUONG_DAN_GNN_V6_ONLINE.md).
+Trainer `train_hierarchical_ppo.py` đã sửa lỗi chuyển scenario. Kiểm tra bằng
+`python -m unittest train_hierarchical_ppo_test -v`.
+
 ---
 
 ## 1. Tổng Quan Nhanh Về Bài Toán & Mốc Thời Gian

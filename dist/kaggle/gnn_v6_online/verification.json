@@ -1,0 +1,33 @@
+{
+  "policy_sha256": "f8ffab3634758aa714ea9d4382795def4181ac5e0200591062032c300671ef2f",
+  "weights_equal_to_original": true,
+  "actions_equal_to_original_checkpoint": true,
+  "neural_weights_unchanged": true,
+  "rls_coefficients_updated": true,
+  "resets_per_scenario": true,
+  "bounded_actions_checked": 624,
+  "gateway_mock_rls_updates": {
+    "public": 46,
+    "competition_rerun": 46
+  },
+  "official_gateway_executed": false,
+  "full_validation_completed": false,
+  "simulator_smoke": [
+    {
+      "scenario": "building_train_1/fairbanks_1",
+      "steps": 288,
+      "rls_updates": 286,
+      "fallbacks": 0,
+      "mean_policy_ms": 1.6217281239126653,
+      "p95_policy_ms": 2.5264149924623776
+    },
+    {
+      "scenario": "building_train_1/phoenix_5",
+      "steps": 288,
+      "rls_updates": 286,
+      "fallbacks": 0,
+      "mean_policy_ms": 1.6220725705756598,
+      "p95_policy_ms": 2.5799599912716076
+    }
+  ]
+}

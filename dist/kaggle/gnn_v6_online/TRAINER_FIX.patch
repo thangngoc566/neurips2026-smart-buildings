@@ -1,0 +1,19 @@
+diff --git a/train_hierarchical_ppo.py b/train_hierarchical_ppo.py
+index 7799382..10a7485 100644
+--- a/train_hierarchical_ppo.py
++++ b/train_hierarchical_ppo.py
+@@ -140,10 +140,12 @@ def _worker_process_loop(
+     def get_or_advance_ep(force_next: bool = False) -> HierarchicalWorkerEpisode:
+         nonlocal ep, q_idx
+         if ep is None or force_next:
++            # Record the first scenario before releasing the current episode.
++            first_ep = ep is None
+             if ep is not None:
+-                del ep
++                ep.env.close()
++                ep = None
+                 gc.collect()
+-            first_ep = ep is None
+             scen = queue[q_idx % len(queue)]
+             q_idx += 1
+             ep = HierarchicalWorkerEpisode(
